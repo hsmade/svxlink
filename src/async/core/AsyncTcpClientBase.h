@@ -9,7 +9,7 @@ to a remote host. See usage instructions in the class definition.
 
 \verbatim
 Async - A library for programming event driven applications
-Copyright (C) 2003-2017 Tobias Blomberg
+Copyright (C) 2003-2022 Tobias Blomberg
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -50,6 +50,8 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  ****************************************************************************/
 
 #include <AsyncTcpConnection.h>
+#include <AsyncFdWatch.h>
+#include <AsyncDnsLookup.h>
 
 
 /****************************************************************************
@@ -83,8 +85,6 @@ namespace Async
  *
  ****************************************************************************/
 
-class FdWatch;
-class DnsLookup;
 class IpAddress;
 
 
@@ -118,7 +118,7 @@ class IpAddress;
 This is a base class for creating TCP client connections. It should notmally
 not be used direclt but rather the TcpClient class should be used.
 */
-class TcpClientBase
+class TcpClientBase : virtual public sigc::trackable
 {
   public:
     /**
@@ -162,13 +162,43 @@ class TcpClientBase
     /**
      * @brief 	Destructor
      */
-    ~TcpClientBase(void);
+    virtual ~TcpClientBase(void);
+
+    /**
+     * @brief   Move assignmnt operator
+     * @param   other The object to move from
+     * @return  Returns this object
+     */
+    virtual TcpClientBase& operator=(TcpClientBase&& other);
+
+    /**
+     * @brief   Get the name of the remote host as given to connect()
+     * @return  Returns the name of the remote host
+     *
+     * This function return the name of the remote host as it was given to the
+     * connect call. If an IP address was used the text representation of that
+     * will be returned.
+     */
+    std::string remoteHostName(void) const
+    {
+      if (!dns.label().empty())
+      {
+        return dns.label();
+      }
+      return con->remoteHost().toString();
+    }
 
     /**
      * @brief   Bind to the interface having the specified IP address
      * @param   bind_ip The IP address of the interface to bind to
      */
-    void bind(const IpAddress& bind_ip);
+    void setBindIp(const IpAddress& bind_ip);
+
+    /**
+     * @brief   Get the bind IP address
+     * @return  Returns the bind IP address
+     */
+    const IpAddress& bindIp(void) const { return bind_ip; }
 
     /**
      * @brief 	Connect to the remote host
@@ -178,7 +208,7 @@ class TcpClientBase
      * This function will initiate a connection to the remote host. The
      * connection must not be written to before the connected signal
      * (see @ref TcpClient::connected) has been emitted. If the connection is
-     * already established or pending, nothing will be done.
+     * already established or pending, an assertion will be raised.
      */
     void connect(const std::string &remote_host, uint16_t remote_port);
 
@@ -190,7 +220,7 @@ class TcpClientBase
      * This function will initiate a connection to the remote host. The
      * connection must not be written to before the connected signal
      * (see @ref TcpClient::connected) has been emitted. If the connection is
-     * already established or pending, nothing will be done.
+     * already established or pending, an assertion will be raised.
      */
     void connect(const Async::IpAddress& remote_ip, uint16_t remote_port);
 
@@ -200,7 +230,7 @@ class TcpClientBase
      * This function will initiate a connection to the remote host. The
      * connection must not be written to before the connected signal
      * (see @ref TcpClient::connected) has been emitted. If the connection is
-     * already established or pending, nothing will be done.
+     * already established or pending, an assertion will be raised.
      */
     void connect(void);
 
@@ -211,7 +241,7 @@ class TcpClientBase
      * disconnected, nothing will be done. The disconnected signal is not
      * emitted when this function is called
      */
-    void disconnect(void);
+    virtual void disconnect(void) = 0;
 
     /**
      * @brief   Check if the connection is idle
@@ -219,22 +249,66 @@ class TcpClientBase
      *
      * A connection being idle means that it is not connected nor connecting.
      */
-    bool isIdle(void) const { return (sock == -1); }
+    bool isIdle(void) const { return !dns.isPending() && (sock == -1); }
+
+    /**
+     * @brief   Return the connection object for this client connection
+     * @return  Returns the connection object
+     */
+    TcpConnection* conObj(void) { return con; }
 
     /**
      * @brief 	A signal that is emitted when a connection has been established
      */
-    sigc::signal<void>       	      	  connected;
+    sigc::signal<void()>       	      	  connected;
 
   protected:
+    /**
+     * @brief   Check if the connection has been fully connected
+     * @return  Return \em true if the connection was successful
+     *
+     * This function return true when the connection has been fully
+     * established. It will continue to return true even after disconnection
+     * and will be reset at the moment when a new connection attempt is made.
+     */
+    //virtual bool successfulConnect(void)
+    //{
+    //  return m_successful_connect;
+    //}
+
+    /**
+     * @brief   Disconnect from the remote peer
+     *
+     * This function is used internally to close the connection to the remote
+     * peer.
+     */
+    virtual void closeConnection(void);
+
+    /**
+     * @brief   Called when the connection has been established to the server
+     *
+     * This function may be overridden by inheriting classes to get informed of
+     * when a connection has been established. The overriding function should
+     * normally call this function.
+     */
+    virtual void connectionEstablished(void)
+    {
+      //m_successful_connect = true;
+      emitConnected();
+    }
+
+    virtual void emitConnected(void)
+    {
+      connected();
+    }
 
   private:
     TcpConnection *   con;
-    DnsLookup *       dns;
-    std::string       remote_host;
+    DnsLookup         dns;
     int       	      sock;
-    FdWatch *         wr_watch;
+    FdWatch           wr_watch;
     Async::IpAddress  bind_ip;
+    //bool              m_successful_connect  = false;
 
     void dnsResultsReady(DnsLookup& dns_lookup);
     void connectToRemote(void);

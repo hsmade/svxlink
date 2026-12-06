@@ -1,4 +1,4 @@
-.TH SVXLINK.CONF 5 "APRIL 2021" Linux "File Formats"
+.TH SVXLINK.CONF 5 "MAY 2026" Linux "File Formats"
 .
 .SH NAME
 .
@@ -59,6 +59,14 @@ specified, the standard search paths for library files will be used. If that
 also fails a hard-coded default will be used. What that default is depend on the
 architecture but typically on a x86_64 system it is /usr/lib64/svxlink.
 Leaving this variable unset should work in most cases.
+.TP
+.B LOGIC_CORE_PATH
+Specify where the SvxLink logic core plugins can be found. If not set, a
+hard-coded default will be used. What that default is depend on the
+architecture but typically on an x86_64 system it is /usr/lib64/svxlink.
+Leaving this variable unset should work in most cases.
+If this variable is set to empty, the standard search paths for library files
+will be used (see man 3 dlopen).
 .TP
 .B LOGICS
 Specify a comma separated list of logic cores that should be created. The logic core is
@@ -147,7 +155,11 @@ configuration information for linking logics together (see Logic Linking).
 .
 A logic core is what define how SvxLink should behave on the RF channel. The
 SvxLink server can handle more than one logic core and so can be connected to
-more than one transceiver. The configuration variables below are common to all
+more than one transceiver. When configured, a logic core is loaded at runtime
+as a plugin. See the LOGIC_CORE_PATH configuration variable for more
+information on how SvxLink find the logic core plugins.
+.P
+The configuration variables below are common to all
 logic types. Configuration variables that are specific to a certain logic core
 type are described below in a section of its own.
 .TP
@@ -319,6 +331,16 @@ sounds and roger beeps will not have tone sent with them though.
 will always transmit a CTCSS tone as soon as the transmitter is turned on.
 .RE
 .TP
+.B MACRO_PREFIX
+Zero or more DTMF digits a command must start with to be identified as a macro
+command. If a prefix is set, macro commands will have higher priority in the
+command hierarchy. For example, if a module is active the macro will be handled
+as usual by the logic core whereas if no prefix is set the command will go to
+the module. If the user want the core to handle the macro, the command have to
+be prefixed with a star ("force core command").
+Default prefix is 'D'.
+.RE
+.TP
 .B MACROS
 Point out a section that contains the macros that should be used by this logic
 core. See the section description for macros below for more information.
@@ -332,9 +354,23 @@ The gain (dB) to use for audio effects and announcements when there is other tra
 This gain is normally set to something like \-12dB so that announcements and audio effects
 are attenuated when there is other traffic present.
 .TP
-.B ECHOLINK_SAME_PRIORITY
-If set to 1, echolink will get the same priority as RF. This means that an RF opening
-cannot interrupt echolink, and vice versa.
+.B TX_AUDIO_PRIO_RX
+Integer selection priority for direct receiver audio sent to the transmitter
+by the repeater logic. Default: 20.
+.TP
+.B TX_AUDIO_PRIO_LOGIC_CON
+Integer selection priority for audio received from another logic core.
+Default: 10.
+.TP
+.B TX_AUDIO_PRIO_MODULE
+Integer selection priority for audio received from any module, including
+EchoLink. Default: 0. This setting affects all modules, not just EchoLink.
+.PP
+Higher priority audio interrupts lower priority audio. At equal priorities,
+the first active source keeps the transmitter until its audio stream ends;
+the other source can then be selected. To give module audio and RF equal
+priority, set TX_AUDIO_PRIO_MODULE=20 and leave TX_AUDIO_PRIO_RX=20.
+These priorities do not affect announcement audio mixed into the transmitter.
 .TP
 .B QSO_RECORDER
 The QSO recorder is used to write all received audio to files on disk. The
@@ -401,14 +437,52 @@ after starting SvxLink. The device works bidirectional, received dtmf characters
 Example: DTMF_CTRL_PTY=/dev/shm/dtmf_ctrl
 .TP
 .B CTCSS_TO_TG
-Use this variable to specify a comma separated list of pairs of tone
-frequencies and talk groups. When one of the tone frequencies is detected, the
-corresponding talk group will be indicated. This can be used for example by
-ReflectorLogic to automatically switch to a talk group when one of the specified
-tone frequencies is received. You probably also want to configure CTCSS_FQ for
-all receivers to open the squelch on the same tone frequencies.
+Use this configuration variable to specify a comma separated list of pairs of
+tone frequencies and talk groups. When one of the tone frequencies is
+detected, the corresponding talk group will be associated with the received
+audio. This can be used for example by ReflectorLogic to automatically switch
+to a talk group when one of the specified tone frequencies is received. You
+also must configure CTCSS_FQ for all receivers to open the squelch on the same
+tone frequencies.  Otherwise it will not work. Also, the CTCSS squelch
+detector must actually be used in the receiver. It's not enough to just set
+CTCSS_FQ.
 
 Example: CTCSS_TO_TG=127.3:9993,136.5:9995
+.TP
+.B CTCSS_TO_TG_DELAY
+The delay for reporting detected talkgroup from when a CTCSS tone is detected.
+If the squelch close before the delay time has expired, no talkgroup will be
+reported. Default: 0.
+
+Example: CTCSS_TO_TG_DELAY=1000
+.TP
+.B COMMAND_PTY
+Using this configuration variable it is possible to specify a path to a UNIX 98
+PTY that can be used to send commands to a SvxLink logic core. SvxLink will
+create a softlink to the actual slave PTY. For that reason, SvxLink must have
+write permissions in the directory where the softlink should be created.
+Sending commands to the PTY is as simple as doing a
+.B "echo 'THE COMMAND TO EXECUTE' > /path/to/pty"
+after starting SvxLink.
+
+Valid commands:
+.RS
+.IP \(bu 4
+.BR "CFG <section> <tag> <value>" " --"
+Set a configuration variable. Only a few configuration variables support being
+set at runtime. Example: CFG RepeaterLogic ONLINE 0.
+.IP \(bu 4
+.BR "EVENT <event name> [<arg> ...]" " --"
+Call an event handler (TCL function). It is important to specify the correct
+TCL namespace for the function to be found. If no namespace is given, the
+namespace of the current logic core will be added, e.g. "manual_identification"
+is the same as "RepeaterLogic::manual_identification" if the logic core
+namnespace is "RepeaterLogic". To call a function in the root namespace, the
+function name must be prepended with "::".
+Example: EVENT ::playNumber -42.5.
+.RE
+
+Example: COMMAND_PTY=/dev/shm/repeater_logic_ctrl
 .
 .SS Simplex Logic Section
 .
@@ -442,25 +516,6 @@ is open.
 .B RGR_SOUND_ALWAYS
 Set to 1 to always send roger sound after squelch close, even when no module is
 active.
-.TP
-.B COMMAND_PTY
-Using this configuration variable it is possible to specify a path to a UNIX 98
-PTY that can be used to send commands to a SvxLink logic core. SvxLink will
-create a softlink to the actual slave PTY. For that reason, SvxLink must have
-write permissions in the directory where the softlink should be created.
-Sending commands to the PTY is as simple as doing a
-.B "echo 'THE COMMAND TO EXECUTE' > /path/to/pty"
-after starting SvxLink.
-
-Valid commands:
-.RS
-.IP \(bu 4
-.BR "CFG <section> <tag> <value>" " --"
-Set a configuration variable. Only a few configuration variables support being
-set at runtime. Example: CFG RepeaterLogic ONLINE 0.
-.RE
-
-Example: COMMAND_PTY=/dev/shm/repeater_logic_ctrl
 .
 .SS Repeater Logic Section
 .
@@ -499,11 +554,11 @@ you will hear an ugly 1750Hz beep as the first thing.
 A value of 0 will disable 1750 Hz repeater opening.
 .TP
 .B OPEN_ON_CTCSS
-Use this configuration variable if it should be possible to open the repeater with 
-a CTCSS tone (PL). The syntax of the value is tone_fq:min_length. The tone 
-frequency is specified in whole Hz and the minimum tone length is specified in 
-milliseconds. For examples if a 136.5 Hz tone must be asserted for two seconds for 
-the repeater to open, the value 136:2000 should be specified.
+Use this configuration variable if it should be possible to open the repeater
+using a CTCSS tone (PL). The repeater will activate after the specified number
+of milliseconds on detection of any of the CTCSS frequencies specified in the
+receiver configuration. Note that the CTCSS squelch must actually be used as a
+squelch detector in the receiver. It's not enough to just set CTCSS_FQ.
 .TP
 .B OPEN_ON_DTMF
 Use this configuration variable if it should be possible to open the repeater with 
@@ -557,6 +612,13 @@ This configuration variable is used to specify the maximum number of consecutive
 short squelch openings allowed before shutting the repeater down. A good value
 is in between 5-10.
 .TP
+.B SQL_TIMEOUT
+This is a soft timeout value, in seconds, that can be used to indicate to
+repeater users that they have exceeded the recommended maximum time for a
+transmission. When the time is up, a sound will be emitted once every second.
+When the squelch closes, or alternatively when the roger sound is sent, a
+message informing about the timeout will be played back.
+.TP
 .B ACTIVATE_MODULE_ON_LONG_CMD
 This configuration variable activate a feature that might help users not aware
 of the SvxLink command structure. The idea is to activate the specified module
@@ -585,6 +647,11 @@ Setting it to 0 or commenting it out disables the feature.
 This is the minimum time, in milliseconds, that a transmission must last to
 be considered as an identification. This is used as described in the
 IDENT_NAG_TIMEOUT configuration variable.
+.TP
+.B DTMF_IGNORE_WHEN_NOT_UP
+If set to 1 (default), all received DTMF will be ignored when the repeater is
+down (in inactive state). Those using a very short IDLE_TIMEOUT may need to set
+this config variable to 0 to get the desired behavior.
 .
 .SS ReflectorLogic
 .
@@ -600,21 +667,59 @@ configurable so that a talk group can be automatically selected when it's
 active. After a configurable timeout the node will return to monitor all
 configured talk groups if there is no activity on the currently selected talk
 group. Which talk group to select for outgoing traffic for a node can be set to
-a default and/or selected using DTMF commands. The DTMF commands are entered
-through the logic linking definition associated with the reflector.  So if a
-command prefix of 9 have been specified for a link, selecting talk group 888
-will be achieved by entering the command 91888#.
+a default, selected by the CTCSS tone used and/or selected using DTMF
+commands. The DTMF commands are entered through the logic linking definition
+associated with the reflector.  So if a command prefix of 9 have been
+specified for a link, selecting talk group 888 will be achieved by entering
+the command 91888#.
+.P
+The reflector connection will be authenticated using X.509 certificates. Both
+the server and the client require authentication. The AUTH_KEY authentication
+method that was previously used is deprecated. The certificate generation
+process is mostly automated. The contents of the certificate can be customized
+using the configuration variables with the name prefix CERT_. Default values
+are good in most cases. CERT_EMAIL may be good to specify so that the SvxLink
+node owner can be contacted. Ask the reflector sysop what the convention is.
 .TP
 .B TYPE
 The type for a reflector logic core is always
 .BR Reflector .
 .TP
-.B HOST
-The hostname or IP address of the reflector server.
+.B DNS_DOMAIN
+The domain of the SvxReflector server to connect to. To make this work, the DNS
+domain have to be configured with SRV records for all reflector servers serving
+that domain. For example, if the domain is example.org, there must be one or
+more SRV entries in the DNS with the name _svxreflector._tcp.example.org. Each
+SRV record contain information about hostname, port, priority and weight. The
+priority determine in which order SvxLink will try to connect to the servers.
+The weight is used to give different servers with the same priority a
+probability for how often it will be selected.
 .TP
-.B PORT
-The TCP/UDP port number used by the server. The client do not need to open any
-ports in the firewall. Default: 5300.
+.B HOSTS
+A comma separated list of hostname:port pairs of the reflector servers. IP
+address also work. If port is not specified the value of HOST_PORT will be used
+as a default. If DNS_DOMAIN is also specified, the values in the HOSTS list
+will be added to the list looked up in the DNS. The order of the entries depend
+on HOST_PRIO, HOST_PRIO_INC and HOST_WEIGHT.
+.TP
+.B HOST_PRIO
+The priority value to use for entries in the HOSTS list. The priority determine
+in which order SvxLink will try to connect to the specified servers. See also
+HOST_PRIO_INC. Default: 100.
+.TP
+.B HOST_PRIO_INC
+The value with which to increase the priority value for each entry in the HOSTS
+list. The first value will be the one specified by HOST_PRIO. Default: 1.
+.TP
+.B HOST_WEIGHT
+The weight value will determine how often a server will be selected in
+comparison to servers with the same priority. This variable is only useful when
+one want to set the weight in relation to other SRV records looked up in the
+DNS. The weight values for entries in the HOSTS list will always be the same.
+.TP
+.B HOST_PORT
+The default TCP/UDP port number used by the reflector server. The client do not
+need to open any ports in the firewall. Default: 5300.
 .TP
 .B CALLSIGN
 The callsign of this node. The callsign also serves as the username when
@@ -622,7 +727,9 @@ authenticating to the SvxReflector server.
 .TP
 .B AUTH_KEY
 The authentication key, or password, used when authenticating to the
-SvxReflector server.
+SvxReflector server. When connecting to a modern reflector server, certificates
+are used instead of an AUTH_KEY. Then this configuration variable should be
+left unset.
 .TP
 .B JITTER_BUFFER_DELAY
 A jitter buffer is used to prevent gaps in the audio when the network
@@ -657,6 +764,18 @@ The number of seconds after which a selected talk group will be unselected. The
 node will return to talk group 0 (no talk group) and start monitoring the
 configured talk groups again. The value must be larger than zero. Default: 30
 seconds.
+.TP
+.B TG_SELECT_INHIBIT_TIMEOUT
+Talkgroup selection is inhibited when there is activity on the local frequency
+that does not activate a talkgroup. Only activation due to remote activity
+(monitoring) is inhibited. A talkgroup can be activated as usual by using any
+method for local activation. This feature make it possible to conduct a local
+QSO without being disturbed by remote reflector traffic.
+
+Use this configuration variable to set the number of seconds of inactivity
+before the node will go back to monitoring remote talkgroup activity. The
+default value is taken from TG_SELECT_TIMEOUT if this variable is not set.
+Setting a value of 0 will disable the feature entirely.
 .TP
 .B ANNOUNCE_REMOTE_MIN_INTERVAL
 The minimum number of seconds between announcements of the same TG for remote
@@ -714,6 +833,97 @@ instead of having to use DTMF commands. Note that the timer starts when the QSY
 request is received so the time it takes to play the QSY announcement is also
 included in the timeout time. A good value is within 10 to 15 seconds.
 Default is -1 (disabled).
+.TP
+.B VERBOSE
+Set to 0 to suppress reflector leave/join printouts.
+.TP
+.B CERT_PKI_DIR
+The path to the directory where PKI (Public Key Infrastructure) files will be
+stored.
+
+Example: CERT_PKI_DIR=/var/lib/svxlink/pki
+.TP
+.B CERT_KEYFILE
+The path to the private key for the X.509 client certificate. This file will
+be auto generated if it does not exist. It must be kept secure since this is
+what authenticates your node. It must NOT be sent in the clear over the
+internet for example. Also, if you loose this file you will have to ask the
+reflector sysop to issue a new certificate for the new key.
+
+Example: CERT_KEYFILE=/var/lib/svxlink/pki/MYCALL.key
+.TP
+.B CERT_CSRFILE
+The path to the certificate signing request for the X.509 client certificate.
+This file will be auto generated if it does not exist or if the configuration
+information has been changed. When a new CSR is generated, the reflector sysop
+need to sign it before it will become active.
+
+Example: CERT_CSRFILE=/var/lib/svxlink/pki/MYCALL.csr
+.TP
+.B CERT_CRTFILE
+The path to the X.509 client certificate. This file is a public file that is
+used to identify your node. It is sent to the reflector during the
+authentication procedure. It will be created after the CSR has been signed by
+the reflector sysop. The reflector will send this file to the client during
+the authentication procedure if it's missing on the node or if the certificate
+has been updated.
+
+Example: CERT_CRTFILE=/var/lib/svxlink/pki/MYCALL.crt
+.TP
+.B CERT_CAFILE
+The path to the X.509 certificate bundle. This file contains one or more
+certificates that is used to verify the authenticity of the reflector server.
+
+Example: CERT_CAFILE=/var/lib/svxlink/pki/ca-bundle.pem
+.TP
+.B CERT_DOWNLOAD_CA_BUNDLE
+The CA bundle is by default downloaded from the reflector server if it's
+missing or need to be updated. Set this configuration variable to 0 to disable
+that behaviour. That should be done if you want to provide your own CA bundle.
+.TP
+.B CERT_SUBJ_GN, CERT_SUBJ_givenName
+The name of the person, with which s/he is normally called, owning the
+SvxLink node.
+
+Example: CERT_SUBJ_GN=John
+.TP
+.B CERT_SUBJ_SN, CERT_SUBJ_surname
+The family name of the person owning the SvxLink node.
+
+Example: CERT_SUBJ_SN=Doe
+.TP
+.B CERT_SUBJ_OU, CERT_SUBJ_organizationalUnitName
+The name of the organizational unit to which the SvxLink node belongs. That
+may be a subdivision of a ham radio organization for example.
+
+Example: CERT_SUBJ_OU="VHF/UHF Unit"
+.TP
+.B CERT_SUBJ_O, CERT_SUBJ_organizationName
+The name of the organization to which the SvxLink node belongs. That may be a
+ham radio club for example.
+
+Example: CERT_SUBJ_O=SSA
+.TP
+.B CERT_SUBJ_L, CERT_SUBJ_localityName
+The name of the city where the SvxLink node is located.
+
+Example: CERT_SUBJ_L=Stockholm
+.TP
+.B CERT_SUBJ_ST, CERT_SUBJ_stateOrProvinceName
+The name of the state or province where the SvxLink node is located.
+
+Example: CERT_SUBJ_ST=Södermanland
+.TP
+.B CERT_SUBJ_C, CERT_SUBJ_countryName
+The ISO 3166 country code for the country where the SvxLink node is located.
+
+Example: CERT_SUBJ_C=SE
+.TP
+.B CERT_EMAIL
+A comma separated list of email addresses where the SvxLink node owners can be
+reached.
+
+Example: CERT_EMAIL=mycall1@example.com,mycall2@example.com
 .P
 It is also possible to set audio codec parameters using the same configuration
 variables as documented for networked receivers and transmitters. For example,
@@ -852,11 +1062,12 @@ The link is activated/deactivated using DTMF commands and/or automatically
 depending on your configuration.  When the link is active, all audio received
 by one logic will be transmitted by the other logic(s).
 .P
-The name of the logic linking section can be chosen freely. In the example 
-configuration file, there is a section [LinkToR4]. To use a logic linking 
-section in a logic core it must be pointed out by the LINKS configuration 
-variable in the GLOBAL section.
-Example: GLOBAL/LINKS=LinkToR4
+The name of the logic linking section can be chosen freely. In the example
+configuration file, there are a couple of sections: [ReflectorLink] and
+[LinkToR4]. To use a logic linking section in a logic core it must be pointed
+out by the LINKS configuration variable in the GLOBAL section. Multiple links
+are separated with a comma.
+Example: GLOBAL/LINKS=ReflectorLink,LinkToR4
 .TP
 .B CONNECT_LOGICS
 A comma separated list of logic specifications for the logic cores to connect
@@ -866,10 +1077,10 @@ the logic to include in the link. To manually activate or deactivate the link
 from the just specified logic, "command" is used. The "announcement name" is
 used when announcing link related activities like activation or deactivation.
 Both "command" and "announcement name" may be left empty if no manual control
-is wanted.
+is desired.
 An example config line may look like this:
 
-RepeaterLogic_2m:99:SK3GW,RepeaterLogic_70cm:94:SK3GK
+  RepeaterLogic_2m:99:SK3GW,RepeaterLogic_70cm:94:SK3GK
 
 It will include two logics in the link, RepeaterLogic_2m and
 RepeaterLogic_70cm. From the 2m side, the link will be activated when the user
@@ -899,6 +1110,14 @@ possible application for this is for example to make the connection of a
 microphone/speaker combination (without DTMF encoder) for brief announcements
 but without having to constantly listen in.
 Example: ACTIVATE_ON_ACTIVITY=MicSpkrLogic
+.TP
+.B ACTIVATE_ON_TG
+Enter a comma separated list of entries on the form logic:tg_regex, which
+should automatically activate the link if the specified talkgroup regular
+expression matches a talkgroup that is activated on the specified logic core.
+Use CTCSS_TO_TG in a SimplexLogic or RepeaterLogic to make it emit a talkgroup
+for a specific subtone.
+Example: ACTIVATE_ON_TG=SimplexLogic:240.*,RepeaterLogic:2403|2404|123
 .
 .SS Local Receiver Section
 .
@@ -955,7 +1174,8 @@ The CTCSS squelch detector checks for the presence of a tone with the specified
 frequency. The tone frequency is specified using the CTCSS_FQ config variable.
 The thresholds are specified using the CTCSS_OPEN_THRESH and CTCSS_CLOSE_THRESH
 config variables. Other config variables that effect the CTCSS squelch is:
-CTCSS_MODE, CTCSS_SNR_OFFSET, CTCSS_BPF_LOW, CTCSS_BPF_HIGH.
+CTCSS_MODE, CTCSS_SNR_OFFSETS, CTCSS_BPF_LOW, CTCSS_BPF_HIGH,
+CTCSS_EMIT_TONE_DETECTED.
 
 The SERIAL squelch detector use a pin in a serial port to detect if the squelch
 is open. This squelch detector can be used if the receiver have an external
@@ -1076,7 +1296,7 @@ ones to choose from:
 .IP \(bu 4
 .BR "0 (Default)"
 Will choose the detection mode that is the default in the software. At the
-moment this is the "Estimated SNR" mode.
+moment this is mode 4, "Overlap+Estimated SNR+Frequency estimation".
 .IP \(bu 4
 .BR "1 (Neighbor bins)"
 This detection mode will use three narrow frequency bands (~8Hz) to do the
@@ -1102,6 +1322,18 @@ other detection modes. The mean detection time will be something like 150ms.
 The detection bandwidth is very narrow and very sharp so that no adjacent
 tones will trigger the detector. The price to pay for these improvements is
 that is it a bit less sensitive.
+.IP \(bu 4
+.BR "4 (Overlap+Estimated SNR+Frequency estimation)"
+This is an improvement of the mode 3 detector which use another method for
+extracting the phase information from the signal. This phase information can be
+used to calculate an estimation of the tone frequency. The accuracy is like
+tenths of a Herz. Like the mode 3 detector, this detector is faster and more
+selective. With its 0.75% frequency tolerance, it will not trigger on adjacent
+CTCSS tones. However, the "undetect" algorithm does not use the frequency
+estimation so the squelch may be held open by an adjacent tone if already in
+active state. One downside is that it is a bit more CPU hungry due to using 75%
+overlap in the frequency analysis, thus processing each sample three times. The
+reason to use overlap is that the detector will be faster.
 .RE
 .TP
 .B CTCSS_FQ
@@ -1118,36 +1350,45 @@ frequency range (67.0 to 254.1Hz) need to be reasonable flat. When choosing
 tones, try to select tones that are close to each other. However, selecting
 tones too close may cause both to trigger. Also do not select tones that are a
 multiple of another tone since overtones may trigger the wrong one.
-
-If multiple tones are configured when running siglevdetcal, the first one will
-be used for the calibration.
 .TP
 .B CTCSS_OPEN_THRESH
 If CTCSS (PL, subtone) squelch is used (SQL_DET is set to CTCSS), this config
 variable sets the required tone level to indicate squelch open. The value is
-some kind of estimated signal to noise dB value. If using CTCSS mode 2 or 3 it
-is helpful to set up the CTCSS_SNR_OFFSET config variable. This will make the
-SNR estimation pretty good. Default threshold is 15dB.
+some kind of estimated signal to noise dB value. If using CTCSS mode 2, 3 or 4
+it is helpful to set up the CTCSS_SNR_OFFSETS config variable. This will make
+the SNR estimation pretty good. Default threshold is 15dB.
 .TP
 .B CTCSS_CLOSE_THRESH
 If CTCSS (PL, subtone) squelch is used (SQL_DET is set to CTCSS), this config
 variable sets the required tone level to indicate squelch close. The value is
-some kind of estimated signal to noise dB value. If using CTCSS mode 2 or 3 it
-is helpful to set up the CTCSS_SNR_OFFSET config variable. This will make the
-SNR estimation pretty good. Default threshold is 9dB.
+some kind of estimated signal to noise dB value. If using CTCSS mode 2, 3 or 4
+it is helpful to set up the CTCSS_SNR_OFFSETS config variable. This will make
+the SNR estimation pretty good. Default threshold is 9dB.
 .TP
 .B CTCSS_SNR_OFFSET
-This config variable is used when CTCSS_MODE is set to 0, 2 or 3. It will
-adjust the estimated SNR value so that it becomes very close to a real SNR
+This configuration variable should not be used unless you know why you use it.
+Using CTCSS_SNR_OFFSETS is often more appropriate.
+.TP
+.B CTCSS_SNR_OFFSETS
+This config variable is used when CTCSS_MODE is set to 0, 2, 3 or 4. It will
+adjust the estimated SNR values so that they become very close to a real SNR
 value. This value will have to be adjusted if CTCSS_FQ, CTCSS_MODE,
 CTCSS_BPF_LOW or CTCSS_BPF_HIGH changes.
+
 Use the siglevdetcal utility to find out what to set this config variable to.
 There is no requirement to set this config variable up. The downside is that
 you will then need to experiment more with the CTCSS_OPEN_THRESH and
-CTCSS_CLOSE_THRESH config variables to find the correct squelch level.
+CTCSS_CLOSE_THRESH config variables to find the correct squelch level. If using
+multiple CTCSS frequencies it may not be possible to find good threshold values
+due to uneven frequency characteristics for the receiver.
+
+The format for this config variable is a comma separated list of
+frequency:offset pairs. The CTCSS_SNR_OFFSET variable may be used as a form of
+fallback value that is used if a specific tone frequency in use is missing from
+this list.
 .TP
 .B CTCSS_BPF_LOW
-When CTCSS_MODE is set to 0, 2 or 3, this config variable will set the low
+When CTCSS_MODE is set to 0, 2, 3 or 4, this config variable will set the low
 cutoff frequency for the passband filter. It normally should not have to be
 adjusted but could improve the detector if some interference falls within the
 passband (e.g. mains hum). Note however that the more narrow you make the
@@ -1156,13 +1397,21 @@ increasing the open/close thresholds or by setting up SQL_DELAY and
 SQL_HANGTIME. Default is 60Hz.
 .TP
 .B CTCSS_BPF_HIGH
-When CTCSS_MODE is set to 0, 2 or 3, this config variable will set the high
+When CTCSS_MODE is set to 0, 2, 3 or 4, this config variable will set the high
 cutoff frequency for the passband filter. It normally should not have to be
 adjusted but could improve the detector if some interference falls within the
-passband. Note however that the more narrow you make the
-passband, the less stable the detector will be. You may need to compensate by
-increasing the open/close thresholds or by setting up SQL_DELAY and
-SQL_HANGTIME. Default is 270Hz.
+passband. Note however that the more narrow you make the passband, the less
+stable the detector will be. You may need to compensate by increasing the
+open/close thresholds or by setting up SQL_DELAY and SQL_HANGTIME. Default is
+270Hz.
+.TP
+.B CTCSS_EMIT_TONE_DETECTED
+This configuration variable defaults to 1 which mean that a tone detected
+signal is emitted when a CTCSS tone is detected. This is required for the
+function of other features in SvxLink like CTCSS_TO_TG and OPEN_ON_CTCSS. In
+some situations it may be necessary to disable this behavior, like when using
+advanced squelch configurations where some tones are actively blocked due to
+nearby interference.
 .TP
 .B CTCSS_DEBUG
 Set this to 1 to enable continuously printing SNR values for the CTCSS tone
@@ -1228,10 +1477,9 @@ operation is desired, prefix the pin name with an exclamation mark (!).
 Example: GPIO_SQL_PIN=!gpio4
 .TP
 .B SQL_GPIOD_CHIP
-The GPIO chip to use for squelch. The application tries to figure out whether
-the value is the path to the GPIO chip, its name, label or number.
+The path to the GPIO chip device node to use for squelch.
 
-Example: SQL_GPIOD_CHIP=gpiochip0
+Example: SQL_GPIOD_CHIP=/dev/gpiochip0
 .TP
 .B SQL_GPIOD_LINE
 If GPIOD was specified in SQL_DET, set this config variable to the gpiod line
@@ -1270,7 +1518,7 @@ Below is a simple example of how to set up a combined squelch.
   [Rx1:CTCSS]
   SQL_DET=CTCSS
   CTCSS_FQ=77.0
-  CTCSS_SNR_OFFSET=-3.22
+  CTCSS_SNR_OFFSETS=77.0:-3.22
 
   [Rx1:SIGLEV]
   SQL_DET=SIGLEV
@@ -1302,7 +1550,7 @@ where the SIGLEV squelch is configured.
 .TP
 .B SIGLEV_DET
 Choose which type of signal level detector to use. The available choices are:
-"NONE", "NOISE", "TONE", "AFSK" or "SIM", "CONST". Depending on other
+"NONE", "NOISE" (default), "TONE", "AFSK", "SIM" or "CONST". Depending on other
 configuration there may be more choices available. For example, if a Ddr
 receiver is used there will also be a DDR signal level detector available.  The
 signal level detector is only needed when using multiple receivers in a voter
@@ -1478,11 +1726,13 @@ or commenting it out will disable DTMF detection.
 .TP
 .B DTMF_MUTING
 Mute the audio during the time when a DTMF digit is being received. Note that
-the audio will be delayed 75ms to give the DTMF detector time to do its work.
+the audio will be delayed like 40-75ms, depending on the DTMF decoder used, to
+give the decoder time to do its work.
 This does not matter much on a simplex link but on a repeater it could be
-annoying since you will hear the last 75 milliseconds of your own transmission.
+annoying since you will hear the last 40-75 milliseconds of your own
+transmission.
 To counteract the added delay one can set up the SQL_TAIL_ELIM configuration
-variable to at least 75 milliseconds.
+variable to at least 40 milliseconds.
 Legal values for DTMF_MUTING are 0=disabled, 1=enabled.
 .TP
 .B DTMF_HANGTIME
@@ -1654,6 +1904,14 @@ be mFM;.
 It is possible to specify the same PTY for multiple functions (e.g. squelch,
 ptt etc) in both TX and RX configurations. This may be good if there is one
 script handling all functions.
+.TP
+.B LADSPA_PLUGINS
+Used to set up one or more LADSPA plugins to process the received audio. The
+processing chain is applied just before the final stages of the receiver audio
+processing and will only affect how the audio sounds. Any digital signal
+processing done on the audio before that, like DTMF, CTCSS etc, is unaffected.
+
+See "LADSPA PLUGIN USAGE" for more information.
 .
 .SS Ddr Receiver Section
 .
@@ -2121,10 +2379,9 @@ GPIO.  This normally is /sys/class/gpio but on some hardware, like the Orange
 Pi, the path is /sys/class/gpio_sw.
 .TP
 .B PTT_GPIOD_CHIP
-The GPIO chip to use for PTT. The application tries to figure out whether the
-value is the path to the GPIO chip, its name, label or number.
+The path to the GPIO chip device node to use for PTT.
 
-Example: PTT_GPIOD_CHIP=gpiochip0
+Example: PTT_GPIOD_CHIP=/dev/gpiochip0
 .TP
 .B PTT_GPIOD_LINE
 If GPIOD was specified in PTT_TYPE, set this config variable to the gpiod line
@@ -2205,17 +2462,25 @@ transmitted the CTCSS_LEVEL variable must also be setup and also the
 TX_CTCSS variable in the logic core configuration section.
 .TP
 .B CTCSS_LEVEL
-The level in percent (0-100) of the CTCSS tone to transmit. What level to set is
-hard to say. The FM modulation swing of the tone should be in between 500-800
-Hz. That is a bit hard to measure if you don't have the right equipment. A
-normal FM station have a maximum swing of 5kHz so if you manage to calibrate
-everything so that you get maximum swing when the sound card audio is at peak
-level, the tone level should be in between 10-16%. However, most often the audio
-settings are configured a bit higher than max since the audio seldom reaches
-maximum level. Then the level of the CTCSS tone should be reduced. The default
-in the configuration file is 9%. For the tone to be transmitted the CTCSS_FQ
-variable must also be setup and also the TX_CTCSS variable in the logic core
-configuration section.
+The level in dBFS of the CTCSS tone to transmit. A value of 0 is the highest
+level and lower (negative) values give a lower level. What level to set depend
+on multiple factors like the audio calibration settings and the low-pass
+characteristics of the hardware. Assuming an ideal audio path with a completely
+flat frequency response over the whole audio spectrum, including the CTCSS
+frequency band, and a standard audio calibration where maximum FM deviation
+corresponds to -6 dBFS, the following applies.
+
+The FM deviation of the CTCSS tone should be in between 500-800 Hz if
+using an FM channel with a maximum deviation of 5 kHz. Given that you can
+calculate what the level in dBFS should be:
+
+  Llow  = 20 * log10(500/5000) - 6 = -26
+  Lmid  = 20 * log10(650/5000) - 6 = -24
+  Lhigh = 20 * log10(800/5000) - 6 = -22
+
+The default in the configuration file is -24. For the tone to be transmitted
+the CTCSS_FQ variable must also be set up and also the TX_CTCSS variable in the
+logic core configuration section.
 .TP
 .B PREEMPHASIS
 Enable this feature if you are modulating the FM modulator directly, like
@@ -2264,6 +2529,14 @@ disabled.
 The TONE_SIGLEV_LEVEL configuration variable is used to set the tone level.
 It is a value in the 1-100 range which indicate the output level in percent
 of the maximum possible level. The default is 10.
+.TP
+.B LADSPA_PLUGINS
+Used to set up one or more LADSPA plugins to process the transmitted audio.
+The processing chain is applied right at the top of the transmitter audio
+processing and will only affect how the audio sounds. Any digital signal
+processing done on the audio after that, like DTMF, CTCSS etc, is unaffected.
+
+See "LADSPA PLUGIN USAGE" for more information.
 .TP
 .B MASTER_GAIN
 This configuration variable can be used to fine tune or increase the audio
@@ -2492,7 +2765,7 @@ from the radio interface.
 .TP
 .B TIMEOUT
 Specify the timeout time, in seconds, after which a module will be automatically
-deactivated if there has been no activity.
+deactivated if there has been no activity. Not including this parameter removes the timeout.
 .TP
 .B MUTE_LOGIC_LINKING
 Set to 1 to mute all logic linking audio when the module is activated or 0 to
@@ -2505,11 +2778,16 @@ manual page.
 .
 .SS LocationInfo
 .
+The LocationInfo configuration section is used to specify information that
+should be sent into the APRS network and also to the Echolink link status page.
+The use of location info is activated by setting the LOCATION_INFO
+configuration variable in the GLOBAL section. The following configuration
+variables can be used in the LocationInfo configuration section.
 .TP
 .B STATUS_SERVER_LIST
 Enter a space separated list of EchoLink status servers that should be used
 to send node status beacons. Your node information can be found
-on http://www.echolink.org/links.jsp.
+on https://www.echolink.org/links.jsp.
 The format is host:port. Host - hostname or IP address, port - UDP port.
 Don't change the default unless you know what you are doing. If you don't
 want to update the EchoLink status server, comment out this configuration
@@ -2523,10 +2801,10 @@ STATUS_SERVER_LIST=aprs.echolink.org:5199
 This configuration variable specifies connection parameters for connecting
 to an APRS server network using the TCP protocol. In this case, the positioning
 information is forwarded to the worldwide APRS network. Have a look at
-http://aprs.fi/.
+https://aprs.fi/.
 
 To choose a suitable APRS server from the so called tier 2 network, have a
-look at http://www.aprs2.net/. Either choose a specific server or one of the
+look at https://www.aprs2.net/. Either choose a specific server or one of the
 regional addresses. The regional addresses bundle all APRS servers within a
 region so that a random tier 2 server is chosen within the region. There are
 five regions defined: noam.aprs2.net - North America, euro.aprs2.net - Europe,
@@ -2538,6 +2816,16 @@ or IP address, port - TCP port.
 Example:
 .br
 APRS_SERVER_LIST=euro.aprs2.net:14580
+.TP
+.B FILTER
+Set the APRS-IS filter expression to use. The filter is used to decide which
+APRS packets the APRS-IS server should forward to SvxLink. Documentation on
+filter expressions can be found here:
+https://www.aprs-is.net/javAPRSFilter.aspx
+
+Example:
+.br
+FILTER=m/10
 .TP
 .B LON_POSITION
 The longitude of the station position, entered as "degrees.arcminutes.arcseconds"
@@ -2554,29 +2842,79 @@ Example:
 LAT_POSITION=51.02.22N
 .TP
 .B CALLSIGN
-Enter your callsign for the APRS network with a prefix that indicates the type 
-of station, (ER- for repeaters, EL- for links).
+Enter your callsign for the APRS network. If one of the Echolink prefixes are
+specified an Echolink object and Echolink status will be published.
+The Echolink prefix indicate the type of station and can be either "ER-" for
+repeaters or "EL-" for links.
 
 Examples:
 .br
 CALLSIGN=EL-DL1ABC    # callsign for a link
 .br
-CALLSIGN=ER-DB0ABC    # callsign for a repeater
+CALLSIGN=DB0ABC-1     # callsign (with SSID 1) for node without Echolink
+.TP
+.B SOURCE_CALLSIGN
+Specify the callsign to use as the APRS source address. That callsign must
+comply with the AX.25 source callsign specification. If this configuration
+variable is not specified, the callsign will be extracted from the CALLSIGN
+config variable. Any EL- or ER- prefix will be stripped off.
+
+Example:
+.br
+SOURCE_CALLSIGN=DB0ABC-1
+.TP
+.B LOGIN_CALLSIGN
+Specify the callsign to use to log in to the APRS-IS network. The login
+callsign must comply with the APRS-IS specification found at
+https://www.aprs-is.net/connecting.aspx. If this configuration variable is not
+specified, the callsign will be the same as the source callsign.
+
+Example:
+.br
+LOGIN_CALLSIGN=DB0ABC-2M
 .TP
 .B FREQUENCY
-The tx-frequency of the link/repeater in MHz. For repeaters, information about
-the RX/TX shift in the COMMENT configuration variable may be useful.
+The tx-frequency of the link/repeater in MHz. For repeaters, the TX_OFFSET
+configuration variable should be used to specify the repeater shift.
 
 Example:
 .br
 FREQUENCY=430.050     # tx-frequency is 430.050 MHz
 .TP
+.B FREQUENCY_SEPARATOR
+Use the specified character to separate the PHG from the frequency.
+Unfortunately different transceivers understand different APRS formats. For
+example the Yaesu FTM-510D require that no separator is used and the Kenwood
+TM-D710 require a separator (e.g. "/") to be present. The default is to use a
+slash as the separator character.
+.TP
+.B TX_OFFSET
+The tx offset is the number of kHz from the FREQUENCY where the node is
+listening for other stations. For a repeater that is the "shift" (e.g. -600).
+For a simplex node it's most often 0. The limits for the offset is
+[-9990,+9990] kHz. If not specified it will be set to 0.
+
+Note that when the APRS packet is transmitted the value is expressed in tens of
+kHz. So if the configuration parameter is set to -600 kHz, it will be sent as
+-060.
+.TP
 .B TX_POWER
 The power of your transmitter in watts.
+
+The maximum power allowed in the APRS protocol is 81 watts so if a power grater
+than that is specified it will be set to that maximum value. However, the
+advice is to set it to the actual power if the protocol evolves to handle
+higher powers in the future. So if your transmitter outputs 200 watts, set it
+to that.
 
 Example:
 .br
 TX_POWER=10           # tx output is 10 watts
+.TP
+.B NARROW
+Setting this configuration variable to 1 will indicate that this node is using
+narow band FM, 12.5 kHz channel spacing. The default is 0, meaning a channel
+spacing of 25kHz.
 .TP
 .B ANTENNA_GAIN
 The gain of your antenna in dBd.
@@ -2586,8 +2924,8 @@ Example:
 ANTENNA_GAIN=5        # antenna gain is 5 dBd
 .TP
 .B ANTENNA_HEIGHT
-The height of the link-/repeater antenna in meters or feet above the terrain,
-not sealevel.
+The height of the link-/repeater antenna in meters or feet above the terrain
+(HAAT), NOT sealevel.
 
 Example:
 .br
@@ -2606,13 +2944,18 @@ ANTENNA_DIR=-1        # an omni directional antenna is used
 ANTENNA_DIR=128       # main beam direction is 128 degrees
 .TP
 .B PATH
-The PATH variable controls the way of forwarding your beacon inside the APRS
-network if it is gated by a local APRS digipeater. In some cases it has to be
-changed according to local requirements. Please contact your local APRS sysop
-for further information. Changes should be made only according to the NEWn-N
-paradigm. Leave this variable untouched if you are unsure of its setting.
-No spaces or control characters are allowed. PATH has no influence on the
-propagation on non-RF networks.
+When connecting to APRS-IS, this configuration variable is best left commented
+out so that the default is used (TCPIP*). Only the qAR and qAO constructs may
+be added to the path.  Do not change it unless you really know what you are
+doing.
+
+If you don't connect to APRS-IS you may be able to use this config variable to
+control the way the forwarding of your packets inside the RF APRS network is
+done. In some cases it has to be changed according to local requirements.
+Please contact your local APRS sysop for further information. Changes should be
+made only according to the NEWn-N paradigm. Set it to WIDE1-1 if you are unsure
+of its setting. But once again, leave it unset if you are not sure that it need
+to be set.
 
 Examples:
 .br
@@ -2622,13 +2965,28 @@ PATH=WIDE1-1,WIDE2-2
 .TP
 .B BEACON_INTERVAL
 The interval, in minutes, with which beacons will be sent to the APRS network.
-A good value is 10 minutes. If your beacon is gated via RF, please increase
-the interval a bit to keep the APRS traffic on RF produced by the APRS RF gate
-as low as possible. Intervals shorter than 10 minutes will be changed to 10.
+A good value is 10 minutes. If your beacon is gated via RF in a crowded area,
+it may be necessary to increase the interval a bit to keep the APRS traffic on
+RF produced by the APRS RF gate as low as possible. Intervals shorter than 10
+minutes will be changed to 10.
 
 Example:
 .br
-BEACON_INTERVAL=30    # APRS-beacons will be sent every 30 minutes.
+BEACON_INTERVAL=20    # APRS-beacons will be sent every 20 minutes.
+.TP
+.B SYMBOL
+Specify which APRS symbol that should be displayed on maps. Symbols are
+specified using two characters where the first one determines which symbol
+table to use and the second one select the actual symbol to use from the
+selected table. So for example "/-" is a house and "/r" mean a repeater tower.
+For all details about APRS symbols, have a look at the latest documentation:
+https://www.aprs.org/symbols/symbolsX.txt.
+The specified symbol is only applied to the base callsign and not to the
+Echolink one.
+
+Example:
+.br
+SYMBOL=/r
 .TP
 .B TONE
 The CTCSS sub-audible tone that is to be used for operation over your link or
@@ -2636,31 +2994,52 @@ repeater. If you don't use tone control set it to 0.
 
 Examples:
 .br
-TONE=136      # we are using a CTCSS-tone of 136.5 Hz
+TONE=136.5    # we are using a CTCSS-tone of 136.5 Hz
 .br
 TONE=0        # we don't use CTCSS sub-audible or call tones
 .br
 TONE=1750     # the link/repeater use a tone burst of 1750 Hz
 .TP
 .B STATISTICS_INTERVAL
-Defines the interval in minutes in that an aprs statistic is sent into the aprs
-network. Range: 5-60, default is 10 minutes
+Defines the interval in minutes in that an APRS statistics (telemetry) are sent
+into the aprs network. Range: 5-60 minutes, default is 10 minutes
+.TP
+.B STATISTICS_LOGIC
+The name of the logic core that statistics (telemetry) should be sent for. If
+this configuration variable is not set, telemetry will be sent for all logics.
+That will probably lead to unpredictable results but it depend on what logic
+core types that are loaded in SvxLink.
+
+Example: STATISTICS_LOGIC=SimplexLogic
 .TP
 .B COMMENT
 Specify a short comment here, maybe a link to your website
-or information that could be interesting for others. The length should not
-exceed 255 characters and may not have control characters like "Carriage Return"
+or information that could be interesting for others. The length must not
+exceed 36 characters and may not have control characters like "Carriage Return"
 (\\r) or "Line Feed" (\\n) inside. Make your comment as short as you can to
 give users with a small display (TH-D7) the chance to display the full comment
 text.
 
 Example:
 .br
-COMMENT=[svx] Running SvxLink by SM0SVX
+COMMENT=SvxLink by SM0SVX
 .TP
 .B PTY_PATH
-Specify a path to a communications PTY that can be used by external applications to
-inject APRS packets into the APRS-IS network.
+Specify a path to a communications PTY that can be used by external
+applications to inject APRS packets into the APRS-IS network. A source callsign
+specified with XXXXXX (6 X:es) will be replaced with the configured source
+callsign.
+
+Example:
+.EX
+PTY_PATH=/dev/shm/locationinfo
+
+$ echo 'XXXXXX>APSVX1,TCPIP*:>Testing SvxLink APRS' > /dev/shm/locationinfo
+.EE
+.TP
+.B DEBUG
+Set to 1 to print which APRS packets that are sent into or received from the
+APRS network.
 .
 .SH AUDIO DEVICE SPECIFICATIONS
 .
@@ -2703,14 +3082,17 @@ with the highest signal strength. The choice is made directly after squelch
 open. For the voter to make a correct choice, the signal level detector must be
 calibrated on each receiver.
 
-To use the noise signal level detector, first set SIGLEV_DET=NOISE.
+To use the noise signal level detector, first set SIGLEV_DET=NOISE or, since
+NOISE is the default, just make sure that it's unset.
 There are two configuration variables that is used to calibrate the detector.
 They are SIGLEV_SLOPE and SIGLEV_OFFSET in a local receiver section. The slope
 is the gain of the detector and the offset is used to adjust the detector so
 that when there is no input signal, the detector will return 0. The goal is to
 adjust the detector so that when no signal is received, a value of 0 is produced
 and when full signal strength is received, a value of 100 is produced. It will
-never be exakt but that does not matter.
+never be exact but that does not matter as long as each receiver produce a
+measurement that roughly has the same siglev value as the other receivers for a
+certain signal level.
 
 The calibration is normally done by using the
 .BR siglevdetcal (1)
@@ -2722,7 +3104,7 @@ Before starting the siglevdetcal application, pull the PTT cable since the PTT
 might get triggered during the calibration procedure.
 
 The siglevdetcal utility will also measure the CTCSS tone SNR offset so that
-the CTCSS_SNR_OFFSET config variable can be set up to a proper value.
+the CTCSS_SNR_OFFSETS configuration variable can be set up to a proper value.
 
 If the siglevdetcal application cannot be used for some reason, the manual
 procedure below might be used. This procedure will only work for a
@@ -2742,8 +3124,8 @@ Open the squelch so that there is only noise coming into SvxLink.
 Use a second transceiver to make a short, unmodulated transmission. Release the
 PTT when the "Squelch OPEN" message is printed. Repeat this for about five times.
 .IP 5 4
-Calculate the mean diff (open level - close level) and the mean lower 
-(squelch close) value. Make sure to use at least four significant digits in your
+Calculate the mean diff (open level - close level) and the mean lower (squelch
+close) value. Make sure to use at least four significant digits in your
 calculations.
 .IP 6 4
 SIGLEV_SLOPE = 100 / (mean diff)
@@ -2774,14 +3156,49 @@ event_name = Name of event
 event data = Event specific data
 
 .RS -4
-
+An event must be all on one line so there must be no line breaks. JSON event
+data in the examples below use line breaks to be easier to read.
+.PP
+Pretty printing events containing JSON formatted event data can be done using
+the following one-liner.
+.PP
+.RS 4
+.nf
+.eo
+awk '{ print "{\"name\":\"" $2 "\",\"time\":\"" strftime("%c", $1) "\",\"data\":" $3 "}"; fflush() }' /dev/shm/state_pty | jq .
+.ec
+.fi
+.PP
+.RS -4
 The following specific events exist.
+.TP
+.TP
+.B Tx:state
+Report the state for a transmitter. The event specific data is a JSON object.
+Example:
+.PP
+.RS 9
+  {
+    "id": "T",
+    "name": "Tx1",
+    "transmit": false
+  }
+
+.RS -2
+where the different fields mean:
+.PP
+.RS 4
+name = Configuration file section name for transmitter
+.RS 0
+id = The transmitter ID from configuration
+.RS 0
+transmit = Set to true if the transmitter is transmitting
+.RS -11
 .TP
 .B Voter:sql_state
 Report the state of all squelches and signal levels for all receivers. The
-event specific data is a JSON array containing an object for each receiver. The
-JSON data must all be on one line but is shown pretty printed below for easy
-reading. Example:
+event specific data is a JSON array containing an object for each
+receiver. Example:
 .PP
 .RS 9
   [
@@ -2823,9 +3240,49 @@ sql_open = Set to true if the squelch is open
 active = Set to true if the receiver is the active one, selected by the voter
 .RS 0
 siglev = The measured signal level
+.RE
+.
+.SH LADSPA PLUGIN USAGE
+.
+LADSPA is a framework for sharing pluggable audio components and there are
+numerous plugins to choose from. Each plugin has a name ("label") and zero or
+more configuration parameters ("control input ports"). To find out which
+plugins are installed on your system, use the "listplugins" command. If you
+are missing some plugin it may be available to install using your package
+manager (rpm/yum/dnf, deb/apt etc). To find out more information about a
+plugin, use the "analyseplugin" command (e.g. analyseplugin filter hpf). Learn
+more about the LADSPA framework in their official documentation.
 
-.RS -4
-The fields sql_open, active and siglev will be left out if enabled=false.
+In SvxLink only plugins that have exactly one audio input and one audio
+output can be used, so all stereo plugins are excluded for example.  The same
+thing is valid for input-only or output-only plugins.
+
+The analyseplugin utility will, among other things, list the ports. All ports
+that are typed as "input, control" can be used to configure the plugin. Valid
+range and a default value may also be listed. The format for the
+LADSPA_PLUGINS configuration variable in SvxLink is
+"label1:port1:port2:...:portN,label2:port1:port2:...:portN,@MyPlugConfig,...".
+Note that only control input ports are counted here so when applying the
+parameters any intermingled ports of other types are skipped.
+
+If an instance config start with an @-sign, a configuration section with the
+given name is used to configure the plugin. There must be a LABEL
+configuration item and the rest of the configuration variables in that section
+must match input control port names in the plugin instance specified by LABEL.
+The config variable names are matched against the beginning of the port names
+but does not have to match the whole name.
+
+Example:
+
+  LADSPA_PLUGINS=hpf:1000,@Tx1_Compressor
+
+  [Tx1_Compressor]
+  LABEL=tap_dynamics_m
+  Attack=4
+  Release=500
+  Offset Gain=15
+  Makeup Gain=15
+  Function=13
 .
 .SH FILES
 .

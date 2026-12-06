@@ -6,7 +6,7 @@
 
 \verbatim
 Async - A library for programming event driven applications
-Copyright (C) 2003-2019 Tobias Blomberg / SM0SVX
+Copyright (C) 2003-2026 Tobias Blomberg / SM0SVX
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -79,6 +79,70 @@ using namespace Async;
  *
  ****************************************************************************/
 
+namespace
+{
+  /**
+   * @brief The maximum allowed length of a single HTTP start line or
+   *        header line
+   *
+   * This limit protects against an unauthenticated client streaming an
+   * unbounded amount of data without a terminating CRLF, which would
+   * otherwise make m_row grow without bound.
+   */
+  constexpr size_t MAX_HTTP_LINE_LEN = 8192;
+
+  /**
+   * @brief The maximum number of headers accepted for a single request
+   */
+  constexpr size_t MAX_HTTP_HEADER_COUNT = 100;
+
+  /**
+   * @brief   Accumulate one CRLF terminated line from streaming data
+   * @param   data        The newly received data
+   * @param   data_pos    Position to resume scanning from, updated in place
+   * @param   row         The line accumulator, updated in place
+   * @param   row_complete Set to \em true if a full line was found
+   * @return  Returns \em false if the accumulated line exceeds
+   *          #MAX_HTTP_LINE_LEN, otherwise \em true
+   *
+   * This function factors out the line assembly logic shared between the
+   * start line and header parsing states. It also handles the case where
+   * the CRLF delimiter is split across two separate calls to
+   * onDataReceived, e.g. the '\r' being the last byte of one buffer and
+   * the '\n' being the first byte of the next.
+   */
+  bool appendHttpLine(const std::string& data, size_t& data_pos,
+                       std::string& row, bool& row_complete)
+  {
+    row_complete = false;
+
+    if (!row.empty() && (row.back() == '\r') &&
+        (data_pos < data.size()) && (data[data_pos] == '\n'))
+    {
+      row.pop_back();
+      data_pos += 1;
+      row_complete = true;
+    }
+    else
+    {
+      size_t eol = data.find("\r\n", data_pos);
+      size_t len = eol;
+      if (len != std::string::npos)
+      {
+        len -= data_pos;
+      }
+      row.append(data.substr(data_pos, len));
+      data_pos = eol;
+      if (eol != std::string::npos)
+      {
+        data_pos += 2;
+        row_complete = true;
+      }
+    }
+
+    return row.size() <= MAX_HTTP_LINE_LEN;
+  } /* appendHttpLine */
+} /* anonymous namespace */
 
 
 /****************************************************************************
@@ -116,8 +180,10 @@ HttpServerConnection::HttpServerConnection(size_t recv_buf_len)
   : TcpConnection(recv_buf_len), m_state(STATE_DISCONNECTED),
     m_chunked(false)
 {
+#if 0
   TcpConnection::sendBufferFull.connect(
       sigc::mem_fun(*this, &HttpServerConnection::onSendBufferFull));
+#endif
 } /* HttpServerConnection::HttpServerConnection */
 
 
@@ -127,6 +193,10 @@ HttpServerConnection::HttpServerConnection(
   : TcpConnection(sock, remote_addr, remote_port, recv_buf_len),
     m_state(STATE_EXPECT_START_LINE), m_chunked(false)
 {
+#if 0
+  TcpConnection::sendBufferFull.connect(
+      sigc::mem_fun(*this, &HttpServerConnection::onSendBufferFull));
+#endif
 } /* HttpServerConnection::HttpServerConnection */
 
 
@@ -135,12 +205,27 @@ HttpServerConnection::~HttpServerConnection(void)
 } /* HttpServerConnection::~HttpServerConnection */
 
 
-void HttpServerConnection::disconnect(void)
+TcpConnection& HttpServerConnection::operator=(TcpConnection&& other_base)
 {
-  //cout << "### HttpServerConnection::disconnect\n";
-  disconnectCleanup();
-  TcpConnection::disconnect();
-} /* HttpServerConnection::disconnect */
+  //std::cout << "### HttpServerConnection::operator=(TcpConnection&&)"
+  //          << std::endl;
+
+  this->TcpConnection::operator=(std::move(other_base));
+  auto& other = dynamic_cast<HttpServerConnection&>(other_base);
+
+  m_state = other.m_state;
+  other.m_state = STATE_DISCONNECTED;
+
+  m_row = std::move(other.m_row);
+  other.m_row.clear();
+
+  m_req = std::move(other.m_req);
+
+  m_chunked = other.m_chunked;
+  other.m_chunked = false;
+
+  return *this;
+} /* HttpServerConnection::operator=(TcpConnection&&) */
 
 
 //int HttpServerConnection::write(const void *buf, int count)
@@ -188,10 +273,9 @@ bool HttpServerConnection::write(const Response& res)
 {
   std::ostringstream os;
   os << "HTTP/1.1 " << res.code() << " " << codeToString(res.code()) << "\r\n";
-  for (std::map<std::string, std::string>::const_iterator it=res.headers().begin();
-       it!=res.headers().end(); ++it)
+  for (const auto& header : res.headers())
   {
-    os << (*it).first << ": " << (*it).second << "\r\n";
+    os << header.first << ": " << header.second << "\r\n";
   }
   if (m_chunked)
   {
@@ -239,12 +323,17 @@ bool HttpServerConnection::write(const char* buf, int len)
  *
  ****************************************************************************/
 
+void HttpServerConnection::closeConnection(void)
+{
+  disconnectCleanup();
+  TcpConnection::closeConnection();
+} /* HttpServerConnection::closeConnection */
+
+
 void HttpServerConnection::onDisconnected(DisconnectReason reason)
 {
-  //cout << "### HttpServerConnection::onDisconnected: "
-  //     << TcpConnection::disconnectReasonStr(reason) << "\n";
   disconnectCleanup();
-  disconnected(this, reason);
+  TcpConnection::onDisconnected(reason);
 } /* HttpServerConnection::onDisconnected */
 
 
@@ -260,34 +349,30 @@ int HttpServerConnection::onDataReceived(void *buf, int count)
   {
     if (m_state == STATE_EXPECT_START_LINE)
     {
-      size_t eol = data.find("\r\n", data_pos);
-      size_t len = eol;
-      if (len != std::string::npos)
+      bool row_complete = false;
+      if (!appendHttpLine(data, data_pos, m_row, row_complete))
       {
-        len -= data_pos;
+        std::cerr << "*** ERROR: HTTP request line too long" << std::endl;
+        disconnect();
+        break;
       }
-      m_row.append(data.substr(data_pos, len));
-      data_pos = eol;
-      if (eol != std::string::npos)
+      if (row_complete)
       {
-        data_pos += 2;
         handleStartLine();
         m_row.clear();
       }
     }
     else if (m_state == STATE_EXPECT_HEADER)
     {
-      size_t eol = data.find("\r\n", data_pos);
-      size_t len = eol;
-      if (len != std::string::npos)
+      bool row_complete = false;
+      if (!appendHttpLine(data, data_pos, m_row, row_complete))
       {
-        len -= data_pos;
+        std::cerr << "*** ERROR: HTTP header line too long" << std::endl;
+        disconnect();
+        break;
       }
-      m_row.append(data.substr(data_pos, len));
-      data_pos = eol;
-      if (eol != std::string::npos)
+      if (row_complete)
       {
-        data_pos += 2;
         handleHeader();
         m_row.clear();
       }
@@ -320,7 +405,7 @@ void HttpServerConnection::handleStartLine(void)
 {
   std::istringstream is(m_row);
   std::string protocol;
-  if (!(is >> m_req.method >> m_req.target >> protocol >> std::ws))
+  if (!(is >> m_req.method >> m_req.target >> protocol) || !is.eof())
   {
     std::cerr << "*** ERROR: Could not parse HTTP header" << std::endl;
     disconnect();
@@ -338,7 +423,7 @@ void HttpServerConnection::handleStartLine(void)
   is.clear();
   is.str(protocol.substr(5));
   char dot;
-  if (!(is >> m_req.ver_major >> dot >> m_req.ver_minor >> std::ws) ||
+  if (!(is >> m_req.ver_major >> dot >> m_req.ver_minor) || !is.eof() ||
       (dot != '.'))
   {
     std::cerr << "*** ERROR: Illegal protocol version specification \""
@@ -367,6 +452,13 @@ void HttpServerConnection::handleHeader(void)
     return;
   }
 
+  if (m_req.headers.size() >= MAX_HTTP_HEADER_COUNT)
+  {
+    std::cerr << "*** ERROR: Too many HTTP headers received" << std::endl;
+    disconnect();
+    return;
+  }
+
   size_t colon = m_row.find(":");
   if (colon == std::string::npos)
   {
@@ -392,10 +484,11 @@ void HttpServerConnection::handleHeader(void)
 } /* HttpServerConnection::handleHeader */
 
 
+#if 0
 void HttpServerConnection::onSendBufferFull(bool is_full)
 {
-  cout << "### HttpServerConnection::onSendBufferFull: is_full="
-       << is_full << "\n";
+  //cout << "### HttpServerConnection::onSendBufferFull: is_full="
+  //     << is_full << "\n";
   //if (!is_full)
   //{
   //  while (!m_txq.empty())
@@ -418,17 +511,15 @@ void HttpServerConnection::onSendBufferFull(bool is_full)
   //  }
   //}
 } /* HttpServerConnection::onSendBufferFull */
+#endif
 
 
 void HttpServerConnection::disconnectCleanup(void)
 {
   //std::cout << "### HttpServerConnection::disconnectCleanup" << std::endl;
   m_state = STATE_DISCONNECTED;
-  //for (TxQueue::iterator it = m_txq.begin(); it != m_txq.end(); ++it)
-  //{
-  //  delete *it;
-  //}
-  //m_txq.clear();
+  m_row.clear();
+  m_req.clear();
 } /* HttpServerConnection::disconnectCleanup */
 
 
@@ -438,10 +529,16 @@ const char* HttpServerConnection::codeToString(unsigned code)
   {
     case 200:
       return "OK";
+    case 400:
+      return "Bad Request";
     case 404:
       return "Not Found";
+    case 405:
+      return "Method Not Allowed";
     case 406:
       return "Not Acceptable";
+    case 500:
+      return "Internal Server Error";
     case 501:
       return "Not Implemented";
     default:

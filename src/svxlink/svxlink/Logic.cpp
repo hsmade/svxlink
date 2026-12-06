@@ -10,7 +10,7 @@ specific logic core classes (e.g. SimplexLogic and RepeaterLogic).
 
 \verbatim
 SvxLink - A Multi Purpose Voice Services System for Ham Radio Use
-Copyright (C) 2003-2018 Tobias Blomberg / SM0SVX
+Copyright (C) 2003-2025 Tobias Blomberg / SM0SVX
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -89,7 +89,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 #include "LogicCmds.h"
 #include "Logic.h"
 #include "QsoRecorder.h"
-#include "LinkManager.h"
+//#include "LinkManager.h"
 #include "DtmfDigitHandler.h"
 
 
@@ -152,9 +152,8 @@ using namespace SvxLink;
  *
  ****************************************************************************/
 
-Logic::Logic(Config &cfg, const string& name)
-  : LogicBase(cfg, name),
-    m_rx(0),  	      	      	            m_tx(0),
+Logic::Logic(void)
+  : m_rx(0),  	      	      	            m_tx(0),
     msg_handler(0), 	      	            active_module(0),
     exec_cmd_on_sql_close_timer(-1),        rgr_sound_timer(-1),
     report_ctcss(0.0f),                     event_handler(0),
@@ -171,7 +170,7 @@ Logic::Logic(Config &cfg, const string& name)
     currently_set_tx_ctrl_mode(Tx::TX_OFF), is_online(true),
     dtmf_digit_handler(0),                  state_pty(0),
     dtmf_ctrl_pty(0),                       command_pty(0),
-    echolink_same_priority(false)
+    m_ctcss_to_tg_timer(-1),                m_ctcss_to_tg_last_fq(-1.0f)
 {
   rgr_sound_timer.expired.connect(sigc::hide(
         mem_fun(*this, &Logic::sendRgrSound)));
@@ -180,18 +179,9 @@ Logic::Logic(Config &cfg, const string& name)
 } /* Logic::Logic */
 
 
-Logic::~Logic(void)
+bool Logic::initialize(Async::Config& cfgobj, const std::string& logic_name)
 {
-  cleanup();
-  delete logic_con_out;
-  delete logic_con_in;
-  delete dtmf_digit_handler;
-} /* Logic::~Logic */
-
-
-bool Logic::initialize(void)
-{
-  if (!LogicBase::initialize())
+  if (!LogicBase::initialize(cfgobj, logic_name))
   {
     return false;
   }
@@ -219,12 +209,13 @@ bool Logic::initialize(void)
     return false;
   }
 
-  string event_handler_str;
-  if (!cfg().getValue(name(), "EVENT_HANDLER", event_handler_str))
+  std::string event_handler_str(SVX_SHARE_INSTALL_DIR);
+  event_handler_str += "/events.tcl";
+  cfg().getValue(name(), "EVENT_HANDLER", event_handler_str);
+  if (event_handler_str.empty())
   {
-    cerr << "*** ERROR: Config variable " << name()
-      	 << "/EVENT_HANDLER not set\n";
-    cleanup();
+    std::cerr << "*** ERROR: Config variable " << name()
+              << "/EVENT_HANDLER empty" << std::endl;
     return false;
   }
 
@@ -332,15 +323,29 @@ bool Logic::initialize(void)
     long_cmd_module = module;
   }
 
-  string macro_section;
+  cfg().getValue(name(), "MACRO_PREFIX", m_macro_prefix);
+  std::string macro_section;
   if (cfg().getValue(name(), "MACROS", macro_section))
   {
-    list<string> macro_list = cfg().listSection(macro_section);
-    list<string>::iterator mlit;
-    for (mlit=macro_list.begin(); mlit!=macro_list.end(); ++mlit)
+    const auto& macro_list = cfg().listSection(macro_section);
+    for (const auto& macro : macro_list)
     {
-      cfg().getValue(macro_section, *mlit, value);
-      macros[atoi(mlit->c_str())] = value;
+      std::string macro_expansion;
+      cfg().getValue(macro_section, macro, macro_expansion);
+      macros[atoi(macro.c_str())] = macro_expansion;
+      //std::cout << "### Add macro command: '" << macro << "'='"
+      //          << macro_expansion << "'" << std::endl;
+      MacroCmd *cmd = new MacroCmd(&cmd_parser, m_macro_prefix + macro, this);
+      if (!cmd->addToParser())
+      {
+        std::cerr << "*** ERROR: Failed to add macro command "
+                  << "'" << macro << "' in logic '" << name() << "'. "
+                  << "This is probably due to having set up a macro command "
+                  << "which overlap with an already existing command "
+                  << std::endl;
+        delete cmd;
+        return false;
+      }
     }
   }
 
@@ -402,14 +407,33 @@ bool Logic::initialize(void)
   cfg().getValue(name(), "FX_GAIN_NORMAL", fx_gain_normal);
   cfg().getValue(name(), "FX_GAIN_LOW", fx_gain_low);
 
-  if (cfg().getValue(name(), "ECHOLINK_SAME_PRIORITY", value)) {
-    echolink_same_priority = (value == "1");
+  int tx_audio_prio_rx = 20;
+  int tx_audio_prio_logic_con = 10;
+  int tx_audio_prio_module = 0;
+  struct
+  {
+    const char *tag;
+    int *value;
+  } tx_audio_priorities[] = {
+    {"TX_AUDIO_PRIO_RX", &tx_audio_prio_rx},
+    {"TX_AUDIO_PRIO_LOGIC_CON", &tx_audio_prio_logic_con},
+    {"TX_AUDIO_PRIO_MODULE", &tx_audio_prio_module}
+  };
+  for (const auto& priority : tx_audio_priorities)
+  {
+    if (!cfg().getValue(name(), priority.tag, *priority.value, true))
+    {
+      cerr << "*** ERROR: Illegal value for configuration variable "
+           << name() << "/" << priority.tag << endl;
+      cleanup();
+      return false;
+    }
   }
 
   AudioSource *prev_rx_src = 0;
 
     // Create the RX object
-  cout << "Loading RX: " << rx_name << endl;
+  cout << name() << ": Loading RX \"" << rx_name << "\"" << endl;
   m_rx = RxFactory::createNamedRx(cfg(), rx_name);
   if ((m_rx == 0) || !rx().initialize())
   {
@@ -419,12 +443,26 @@ bool Logic::initialize(void)
     cleanup();
     return false;
   }
-  rx().squelchOpen.connect(mem_fun(*this, &Logic::squelchOpen));
+  rx().squelchOpen.connect([&](bool is_open) {
+        if (is_open)
+        {
+          m_ctcss_to_tg_last_fq = 0.0f;
+          m_ctcss_to_tg_timer.setEnable(true);
+        }
+        else
+        {
+          //std::cout << "### Logic::[]: Disable CTCSS to TG timer"
+          //          << std::endl;
+          m_ctcss_to_tg_timer.setEnable(false);
+        }
+        squelchOpen(is_open);
+      });
   rx().dtmfDigitDetected.connect(mem_fun(*this, &Logic::dtmfDigitDetectedP));
   rx().selcallSequenceDetected.connect(
 	mem_fun(*this, &Logic::selcallSequenceDetected));
   rx().setMuteState(Rx::MUTE_NONE);
   rx().publishStateEvent.connect(mem_fun(*this, &Logic::onPublishStateEvent));
+  rx().signalLevelUpdated.connect(mem_fun(*this, &Logic::signalLevelUpdated));
   prev_rx_src = m_rx;
 
     // This valve is used to turn RX audio on/off into the logic core
@@ -475,7 +513,7 @@ bool Logic::initialize(void)
 
     // Connect the direct RX to TX audio valve to the TX audio selector
   tx_audio_selector->addSource(rpt_valve);
-  tx_audio_selector->enableAutoSelect(rpt_valve, 20);
+  tx_audio_selector->enableAutoSelect(rpt_valve, tx_audio_prio_rx);
 
     // Connect incoming intra logic audio to the TX audio selector
     // through a stream state detector
@@ -485,8 +523,7 @@ bool Logic::initialize(void)
 	mem_fun(*this, &Logic::logicConInStreamStateChanged));
   logic_con_in->addSink(logic_con_in_idle_det, true);
   tx_audio_selector->addSource(logic_con_in_idle_det);
-  if (echolink_same_priority) tx_audio_selector->enableAutoSelect(logic_con_in_idle_det, 10);
-  else tx_audio_selector->enableAutoSelect(logic_con_in_idle_det, 0);
+  tx_audio_selector->enableAutoSelect(logic_con_in_idle_det, tx_audio_prio_logic_con);
 
     // Create a selector and a splitter to handle audio from modules
   audio_from_module_selector = new AudioSelector;
@@ -501,8 +538,7 @@ bool Logic::initialize(void)
 	mem_fun(*this, &Logic::audioFromModuleStreamStateChanged));
   audio_from_module_splitter->addSink(audio_from_module_idle_det, true);
   tx_audio_selector->addSource(audio_from_module_idle_det);
-  if (echolink_same_priority) tx_audio_selector->enableAutoSelect(audio_from_module_idle_det, 20);
-  else tx_audio_selector->enableAutoSelect(audio_from_module_idle_det, 0);
+  tx_audio_selector->enableAutoSelect(audio_from_module_idle_det, tx_audio_prio_module);
 
     // Connect audio from modules to the inter logic audio output
   passthrough = new AudioPassthrough;
@@ -572,7 +608,7 @@ bool Logic::initialize(void)
   prev_tx_src = tx_audio_mixer;
 
     // Create the TX object
-  cout << "Loading TX: " << tx_name << endl;
+  std::cout << name() << ": Loading TX \"" << tx_name << "\"" << endl;
   m_tx = TxFactory::createNamedTx(cfg(), tx_name);
   if ((m_tx == 0) || !tx().initialize())
   {
@@ -619,6 +655,8 @@ bool Logic::initialize(void)
           mem_fun(*this, &Logic::onPublishStateEvent));
   event_handler->playDtmf.connect(mem_fun(*this, &Logic::playDtmf));
   event_handler->injectDtmf.connect(mem_fun(*this, &Logic::injectDtmf));
+  event_handler->getConfigValue.connect(
+          sigc::mem_fun(*this, &Logic::getConfigValue));
   event_handler->setConfigValue.connect(
           sigc::mem_fun(cfg(), &Async::Config::setValue<std::string>));
   event_handler->setVariable("mycall", m_callsign);
@@ -626,8 +664,8 @@ bool Logic::initialize(void)
   sprintf(str, "%.1f", report_ctcss);
   event_handler->setVariable("report_ctcss", str);
   event_handler->setVariable("active_module", "");
-  event_handler->setVariable("is_core_event_handler", "1");
-  event_handler->setVariable("logic_name", name().c_str());
+  event_handler->setVariable("logic_name", name());
+  event_handler->setVariable("logic_type", type());
 
   updateTxCtcss(true, TX_CTCSS_ALWAYS);
 
@@ -645,12 +683,12 @@ bool Logic::initialize(void)
   }
   event_handler->setVariable("loaded_modules", loaded_modules);
 
-  event_handler->processEvent("namespace eval Logic {}");
+  event_handler->processEvent("namespace eval " + name() + "::Logic {}");
   list<string> cfgvars = cfg().listSection(name());
   list<string>::const_iterator cfgit;
   for (cfgit=cfgvars.begin(); cfgit!=cfgvars.end(); ++cfgit)
   {
-    string var = "Logic::CFG_" + *cfgit;
+    string var = name() + "::Logic::CFG_" + *cfgit;
     string value;
     cfg().getValue(name(), *cfgit, value);
     event_handler->setVariable(var, value);
@@ -664,10 +702,8 @@ bool Logic::initialize(void)
 
   if (LocationInfo::has_instance())
   {
-     LocationInfo::AprsStatistics lis;
-     LocationInfo::instance()->aprs_stats.insert(
-         pair<string,LocationInfo::AprsStatistics>(name(), lis));
-     LocationInfo::instance()->aprs_stats[name()].reset();
+      // Ensure that statistics for this logic core get created
+    (void)LocationInfo::instance()->getTransmitting(name());
   }
 
   every_minute_timer.setExpireOffset(100);
@@ -684,7 +720,33 @@ bool Logic::initialize(void)
   dtmf_digit_handler->commandComplete.connect(
       mem_fun(*this, &Logic::putCmdOnQueue));
   exec_cmd_on_sql_close_timer.expired.connect(sigc::hide(
-      mem_fun(dtmf_digit_handler, &DtmfDigitHandler::forceCommandComplete)));
+      mem_fun(*dtmf_digit_handler, &DtmfDigitHandler::forceCommandComplete)));
+
+  int ctcss_to_tg_delay = 0;
+  cfg().getValue(name(), "CTCSS_TO_TG_DELAY", ctcss_to_tg_delay);
+  m_ctcss_to_tg_timer.setTimeout(ctcss_to_tg_delay);
+  m_ctcss_to_tg_timer.expired.connect([&](Async::Timer* t)
+      {
+        //std::cout << "### ctcss_to_tg_timer expired: m_ctcss_to_tg_last_fq="
+        //          << m_ctcss_to_tg_last_fq << std::endl;
+        t->setEnable(false);
+        if (m_ctcss_to_tg_last_fq < 0.0f)
+        {
+          return;
+        }
+        uint16_t uint_fq = static_cast<uint16_t>(
+            round(10.0f*m_ctcss_to_tg_last_fq));
+        auto it = m_ctcss_to_tg.find(uint_fq);
+        uint32_t tg = 0;
+        if (it != m_ctcss_to_tg.end())
+        {
+          tg = it->second;
+          //cout << "### Map CTCSS " << m_ctcss_to_tg_last_fq << " to TG #"
+          //     << tg << endl;
+        }
+        setReceivedTg(tg);
+        m_ctcss_to_tg_last_fq = -1.0f;
+      });
 
   typedef std::vector<SvxLink::SepPair<float, uint32_t> > CtcssToTgVec;
   CtcssToTgVec ctcss_to_tg;
@@ -697,23 +759,18 @@ bool Logic::initialize(void)
   for (CtcssToTgVec::const_iterator it = ctcss_to_tg.begin();
        it != ctcss_to_tg.end(); ++it)
   {
-    int bw = 4;
-    if (it->first > 300)
-    {
-      bw = 50;
-    }
-    if (rx().addToneDetector(it->first, bw, 10, 1000))
-    {
-      uint16_t uint_fq = static_cast<uint16_t>(round(10.0f*it->first));
-      uint32_t tg = it->second;
-      m_ctcss_to_tg[uint_fq] = tg;
-    }
-    else
-    {
-      cerr << "*** WARNING: Could not setup tone detector for CTCSS "
-           << it->first << " to TG #" << it->second << " map in logic "
-           << name() << endl;
-    }
+    uint16_t uint_fq = static_cast<uint16_t>(round(10.0f*it->first));
+    uint32_t tg = it->second;
+    m_ctcss_to_tg[uint_fq] = tg;
+    //if (it->first > 300)
+    //{
+    //  if (!rx().addToneDetector(it->first, 25, 10, 1000))
+    //  {
+    //    cerr << "*** WARNING: Could not setup tone detector for CTCSS "
+    //         << it->first << " to TG #" << it->second << " map in logic "
+    //         << name() << endl;
+    //  }
+    //}
   }
   rx().toneDetected.connect(mem_fun(*this, &Logic::detectedTone));
 
@@ -733,15 +790,20 @@ void Logic::processEvent(const string& event, const Module *module)
   }
   else
   {
-    event_handler->processEvent(string(module->name()) + "::" + event);
+    event_handler->processEvent(name() + "::" + module->name() + "::" + event);
   }
   msg_handler->end();
-}
+} /* Logic::processEvent */
 
 
-void Logic::setEventVariable(const string& name, const string& value)
+void Logic::setEventVariable(const string& varname, const string& value)
 {
-  event_handler->setVariable(name, value);
+  std::string fullname(varname);
+  if (varname[0] != ':')
+  {
+    fullname = name() + "::" + varname;
+  }
+  event_handler->setVariable(fullname, value);
 } /* Logic::setEventVariable */
 
 
@@ -932,7 +994,7 @@ void Logic::selcallSequenceDetected(std::string sequence)
 {
   if ((sequence.compare(sel5_from) >= 0) && (sequence.compare(sel5_to) <= 0))
   {
-    string s = "D" + sequence + "#";
+    string s = m_macro_prefix + sequence + "#";
     processMacroCmd(s);
   }
   else
@@ -997,6 +1059,25 @@ Async::AudioSource *Logic::logicConOut(void)
 } /* Logic::logicConOut */
 
 
+void Logic::remoteCmdReceived(LogicBase* src_logic, const std::string& cmd)
+{
+  stringstream ss;
+  ss << "remote_cmd_received ";
+  ss << src_logic->name() << " ";
+  ss << cmd;
+  processEvent(ss.str());
+} /* Logic::remoteCmdReceived */
+
+
+void Logic::remoteReceivedTgUpdated(LogicBase *src_logic, uint32_t tg)
+{
+  stringstream ss;
+  ss << "remote_received_tg_updated ";
+  ss << src_logic->name() << " ";
+  ss << tg;
+  processEvent(ss.str());
+} /* Logic::remoteReceivedTgUpdated */
+
 
 /****************************************************************************
  *
@@ -1004,18 +1085,34 @@ Async::AudioSource *Logic::logicConOut(void)
  *
  ****************************************************************************/
 
+Logic::~Logic(void)
+{
+  cleanup();
+  delete logic_con_out;
+  delete logic_con_in;
+  delete dtmf_digit_handler;
+} /* Logic::~Logic */
+
+
 void Logic::squelchOpen(bool is_open)
 {
+  //std::cout << "### Logic::squelchOpen: is_open=" << is_open << std::endl;
+
   if (active_module != 0)
   {
     active_module->squelchOpen(is_open);
   }
 
+  signalLevelUpdated(rx().signalStrength());
   stringstream ss;
   ss << "squelch_open " << rx().sqlRxId() << " " << (is_open ? "1" : "0");
   processEvent(ss.str());
 
-  if (!is_open)
+  if (is_open)
+  {
+    exec_cmd_on_sql_close_timer.setEnable(false);
+  }
+  else
   {
     const string &received_digits = dtmf_digit_handler->command();
     if (!dtmf_digit_handler->antiFlutterActive() &&
@@ -1031,24 +1128,16 @@ void Logic::squelchOpen(bool is_open)
       }
     }
     processCommandQueue();
-    setReceivedTg(0);
-  }
-  else
-  {
-    exec_cmd_on_sql_close_timer.setEnable(false);
   }
 
   if (LocationInfo::has_instance())
   {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    LocationInfo::instance()->setReceiving(name(), tv, is_open);
+    LocationInfo::instance()->setReceiving(name(), is_open);
   }
 
   updateTxCtcss(is_open, TX_CTCSS_SQL_OPEN);
 
   checkIdle();
-
 } /* Logic::squelchOpen */
 
 
@@ -1066,9 +1155,7 @@ void Logic::transmitterStateChange(bool is_transmitting)
   if (LocationInfo::has_instance() &&
       (LocationInfo::instance()->getTransmitting(name()) != is_transmitting))
   {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    LocationInfo::instance()->setTransmitting(name(), tv, is_transmitting);
+    LocationInfo::instance()->setTransmitting(name(), is_transmitting);
   }
 
   stringstream ss;
@@ -1118,11 +1205,33 @@ void Logic::commandPtyCmdReceived(const void *buf, size_t count)
     }
     cfg().setValue(section, tag, value);
   }
+  else if (cmd == "EVENT")
+  {
+    std::string event(std::istreambuf_iterator<char>(ss >> std::ws), {});
+    if (!ss || (event.size() == 0))
+    {
+      std::cerr << "*** ERROR: Invalid PTY command in logic "
+                << name() << ": \"" << cmdline << "\". "
+                << "Usage: EVENT <event name> [<arg> ...]"
+                << std::endl;
+      return;
+    }
+    if (event.find("::") != event.npos)
+    {
+      msg_handler->begin();
+      event_handler->processEvent(event);
+      msg_handler->end();
+    }
+    else
+    {
+      processEvent(event);
+    }
+  }
   else
   {
     std::cerr << "*** ERROR: Unknown PTY command in logic "
               << name() << ": \"" << cmdline << "\". "
-              << "Valid commands are: CFG"
+              << "Valid commands are: CFG, EVENT"
               << std::endl;
   }
 } /* Logic::commandPtyCmdReceived */
@@ -1262,8 +1371,8 @@ void Logic::loadModules(void)
 
 void Logic::loadModule(const string& module_cfg_name)
 {
-  cout << "Loading module \"" << module_cfg_name << "\" into logic \""
-       << name() << "\"\n";
+  std::cout << name() << ": Loading module \"" << module_cfg_name << "\""
+            << std::endl;
 
   string module_path;
   cfg().getValue("GLOBAL", "MODULE_PATH", module_path);
@@ -1272,7 +1381,8 @@ void Logic::loadModule(const string& module_cfg_name)
   cfg().getValue(module_cfg_name, "NAME", plugin_name);
 
     // Define the module namespace so that we can set some variables in it
-  event_handler->processEvent("namespace eval " + plugin_name + " {}");
+  event_handler->processEvent(
+      "namespace eval " + name() + "::" + plugin_name + " {}");
 
   cfg().getValue(module_cfg_name, "PLUGIN_NAME", plugin_name);
 
@@ -1434,7 +1544,8 @@ void Logic::processCommand(const std::string &cmd, bool force_core_cmd)
       processCommand(rest, true);
     }
   }
-  else if (cmd[0] == 'D')
+  else if (!m_macro_prefix.empty() &&
+           (cmd.substr(0, m_macro_prefix.size()) == m_macro_prefix))
   {
     processMacroCmd(cmd);
   }
@@ -1479,8 +1590,9 @@ void Logic::processCommand(const std::string &cmd, bool force_core_cmd)
 void Logic::processMacroCmd(const string& macro_cmd)
 {
   cout << name() << ": Processing macro command: " << macro_cmd << "...\n";
-  assert(!macro_cmd.empty() && (macro_cmd[0] == 'D'));
-  string cmd(macro_cmd, 1);
+  std::string prefix(macro_cmd, 0, m_macro_prefix.size());
+  assert(!macro_cmd.empty() && (prefix == m_macro_prefix));
+  string cmd(macro_cmd, m_macro_prefix.size());
   if (cmd.empty())
   {
     cerr << "*** Macro error in logic " << name() << ": Empty command.\n";
@@ -1679,10 +1791,10 @@ void Logic::cleanup(void)
   rgr_sound_timer.setEnable(false);
   every_minute_timer.stop();
 
-  if (LinkManager::hasInstance())
-  {
-    LinkManager::instance()->deleteLogic(this);
-  }
+  //if (LinkManager::hasInstance())
+  //{
+  //  LinkManager::instance()->deleteLogic(this);
+  //}
 
   delete event_handler;               event_handler = 0;
   delete m_tx;        	      	      m_tx = 0;
@@ -1748,15 +1860,10 @@ void Logic::onPublishStateEvent(const string &event_name, const string &msg)
 
 void Logic::detectedTone(float fq)
 {
-  //cout << name() << ": " << fq << " Hz tone call detected" << endl;
-  uint16_t uint_fq = static_cast<uint16_t>(round(10.0f*fq));
-  std::map<uint16_t, uint32_t>::const_iterator it = m_ctcss_to_tg.find(uint_fq);
-  if (it != m_ctcss_to_tg.end())
-  {
-    uint32_t tg = it->second;
-    //cout << "### Map CTCSS " << fq << " to TG #" << tg << endl;
-    setReceivedTg(tg);
-  }
+  //std::cout << "### Logic::detectedTone[" << name() << "]: " << fq
+  //          << " Hz tone call detected" << endl;
+  m_ctcss_to_tg_last_fq = fq;
+  m_ctcss_to_tg_timer.setEnable(true);
 } /* Logic::detectedTone */
 
 
@@ -1767,7 +1874,7 @@ void Logic::cfgUpdated(const std::string& section, const std::string& tag)
     std::string value;
     if (cfg().getValue(name(), tag, value))
     {
-      event_handler->setVariable("Logic::CFG_" + tag, value);
+      event_handler->setVariable(name() + "::Logic::CFG_" + tag, value);
       processEvent("config_updated CFG_" + tag + " \"" + value + "\"");
     }
     if (tag == "ONLINE")
@@ -1780,6 +1887,21 @@ void Logic::cfgUpdated(const std::string& section, const std::string& tag)
     }
   }
 } /* Logic::cfgUpdated */
+
+
+bool Logic::getConfigValue(const std::string& section, const std::string& tag,
+                           std::string& value)
+{
+  return cfg().getValue(section, tag, value, true);
+} /* Logic::getConfigValue */
+
+
+void Logic::signalLevelUpdated(float siglev)
+{
+  std::ostringstream ss;
+  ss << "siglev_updated " << rx().sqlRxId() << " " << siglev;
+  processEvent(ss.str());
+} /* Logic::signalLevelUpdated */
 
 
 /*

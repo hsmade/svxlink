@@ -9,7 +9,7 @@ application that use the Async classes.
 
 \verbatim
 Async - A library for programming event driven applications
-Copyright (C) 2003-2015 Tobias Blomberg
+Copyright (C) 2003-2022 Tobias Blomberg
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -83,6 +83,7 @@ namespace Async
 
 class Timer;
 class FdWatch;
+class DnsLookup;
 class DnsLookupWorker;
 
 
@@ -175,7 +176,7 @@ class Application : public sigc::trackable
      * In this case the function take two arguments where the first is a bool
      * and the second is an integer.
      */
-    void runTask(sigc::slot<void> task);
+    void runTask(sigc::slot<void()> task);
     
   protected:
     void clearTasks(void);
@@ -185,7 +186,7 @@ class Application : public sigc::trackable
     friend class Timer;
     friend class DnsLookup;
     
-    typedef std::list<sigc::slot<void> > SlotList;
+    typedef std::list<sigc::slot<void()>> SlotList;
 
     static Application *app_ptr;
     
@@ -197,7 +198,7 @@ class Application : public sigc::trackable
     virtual void delFdWatch(FdWatch *fd_watch) = 0;
     virtual void addTimer(Timer *timer) = 0;
     virtual void delTimer(Timer *timer) = 0;
-    virtual DnsLookupWorker *newDnsLookupWorker(const std::string& label) = 0;
+    virtual DnsLookupWorker *newDnsLookupWorker(const DnsLookup& lookup) = 0;
     
 };  /* class Application */
 

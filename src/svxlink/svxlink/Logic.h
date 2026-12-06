@@ -10,7 +10,7 @@ specific logic core classes (e.g. SimplexLogic and RepeaterLogic).
 
 \verbatim
 SvxLink - A Multi Purpose Voice Services System for Ham Radio Use
-Copyright (C) 2004-2018  Tobias Blomberg / SM0SVX
+Copyright (C) 2004-2025  Tobias Blomberg / SM0SVX
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -141,31 +141,31 @@ class DtmfDigitHandler;
  ****************************************************************************/
 
 /**
-@brief	This class implements the core logic of SvxLink
+@brief	This class implements the functions in common for RF logic cores
 @author Tobias Blomberg
 @date   2004-03-23
+
+This class is used as the base class for all logic cores that implement "RF"
+behaviour. That is, logic cores which are primarily intended to operate a radio
+channel, e.g. RepeaterLogic and SimplexLogic.
 */
 class Logic : public LogicBase
 {
   public:
 
     /**
-     * @brief 	Default constuctor
+     * @brief 	Default constructor
      */
-    Logic(Async::Config& cfg, const std::string& name);
+    Logic(void);
 
     /**
-     * @brief 	Destructor
+     * @brief   Initialize the logic core
+     * @param   cfgobj      A previously initialized configuration object
+     * @param   plugin_name The name of the logic core
+     * @return  Returns \em true on success or \em false on failure
      */
-    virtual ~Logic(void);
-
-    /**
-     * @brief 	A_brief_member_function_description
-     * @param 	param1 Description_of_param1
-     * @return	Return_value_of_this_member_function
-     */
-
-    virtual bool initialize(void);
+    virtual bool initialize(Async::Config& cfgobj,
+                            const std::string& plugin_name) override;
 
     virtual void processEvent(const std::string& event, const Module *module=0);
     void setEventVariable(const std::string& name, const std::string& value);
@@ -204,9 +204,21 @@ class Logic : public LogicBase
     virtual Async::AudioSink *logicConIn(void);
     virtual Async::AudioSource *logicConOut(void);
 
+    virtual void remoteCmdReceived(LogicBase* src_logic,
+                                   const std::string& cmd);
+    virtual void remoteReceivedTgUpdated(LogicBase *src_logic, uint32_t tg);
+
+
     CmdParser *cmdParser(void) { return &cmd_parser; }
 
+    void processMacroCmd(const std::string &macro_cmd);
+
   protected:
+    /**
+     * @brief 	Destructor
+     */
+    virtual ~Logic(void) override;
+
     virtual void squelchOpen(bool is_open);
     virtual void allMsgsWritten(void);
     virtual void dtmfDigitDetected(char digit, int duration);
@@ -231,12 +243,6 @@ class Logic : public LogicBase
       TX_CTCSS_ALWAYS=1, TX_CTCSS_SQL_OPEN=2, TX_CTCSS_LOGIC=4,
       TX_CTCSS_MODULE=8, TX_CTCSS_ANNOUNCEMENT=16
     } TxCtcssType;
-
-    struct AprsStatistics : public LocationInfo::AprsStatistics
-    {
-      time_t last_rx_sec;
-      time_t last_tx_sec;
-    };
 
     Rx	      	      	      	    *m_rx;
     Tx	      	      	      	    *m_tx;
@@ -276,7 +282,6 @@ class Logic : public LogicBase
     uint8_t			    tx_ctcss_mask;
     std::string                     sel5_from;
     std::string                     sel5_to;
-    AprsStatistics                  aprs_stats;
     Tx::TxCtrlMode                  currently_set_tx_ctrl_mode;
     bool                            is_online;
     std::string                     online_cmd;
@@ -285,14 +290,15 @@ class Logic : public LogicBase
     Async::Pty                      *dtmf_ctrl_pty;
     std::map<uint16_t, uint32_t>    m_ctcss_to_tg;
     Async::Pty                      *command_pty;
-    bool                            echolink_same_priority;
+    Async::Timer                    m_ctcss_to_tg_timer;
+    float                           m_ctcss_to_tg_last_fq;
+    std::string                     m_macro_prefix                {"D"};
 
     void loadModules(void);
     void loadModule(const std::string& module_name);
     void unloadModules(void);
     void processCommandQueue(void);
     void processCommand(const std::string &cmd, bool force_core_cmd=false);
-    void processMacroCmd(const std::string &macro_cmd);
     void putCmdOnQueue(void);
     void sendRgrSound(void);
     void timeoutNextMinute(void);
@@ -308,6 +314,9 @@ class Logic : public LogicBase
                              const std::string &msg);
     void detectedTone(float fq);
     void cfgUpdated(const std::string& section, const std::string& tag);
+    bool getConfigValue(const std::string& section, const std::string& tag,
+                        std::string& value);
+    void signalLevelUpdated(float siglev);
 
 };  /* class Logic */
 

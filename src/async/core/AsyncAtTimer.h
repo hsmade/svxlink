@@ -44,6 +44,7 @@ An example of how to use the AsyncAtTimer class
  ****************************************************************************/
 
 #include <time.h>
+#include <sys/time.h>
 #include <sigc++/sigc++.h>
 
 
@@ -137,6 +138,8 @@ class AtTimer : public sigc::trackable
   public:
     /**
      * @brief   Default constructor
+     *
+     * After default construction the timer will be disabled.
      */
     AtTimer(void);
 
@@ -146,7 +149,7 @@ class AtTimer : public sigc::trackable
      * @param   do_start Set to \em true (default) if the timer should start
      *                   upon creation
      */
-    AtTimer(struct tm &tm, bool do_start=true);
+    explicit AtTimer(struct tm &tm, bool do_start=true);
   
     /**
      * @brief 	Destructor
@@ -197,14 +200,14 @@ class AtTimer : public sigc::trackable
      * to delete the timer in the connected slot if it is known to be the
      * only connected slot.
      */
-    sigc::signal<void, AtTimer *> expired;
+    sigc::signal<void(AtTimer*)> expired;
 
   protected:
     
   private:
-    Timer           m_timer;
+    Timer           m_timer         {-1};
     struct timeval  m_expire_at;
-    int             m_expire_offset;
+    int             m_expire_offset {0};
 
     AtTimer(const AtTimer&);
     AtTimer& operator=(const AtTimer&);

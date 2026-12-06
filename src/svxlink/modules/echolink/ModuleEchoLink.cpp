@@ -6,7 +6,7 @@
 
 \verbatim
 A module (plugin) for the multi purpose tranciever frontend system.
-Copyright (C) 2004-2014 Tobias Blomberg / SM0SVX
+Copyright (C) 2004-2026 Tobias Blomberg / SM0SVX
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -580,6 +580,8 @@ void ModuleEchoLink::moduleCleanup(void)
   dir = 0;
   delete proxy;
   proxy = 0;
+  delete pty;
+  pty = 0;
   delete cbc_timer;
   cbc_timer = 0;
   delete dbc_timer;
@@ -1527,7 +1529,7 @@ void ModuleEchoLink::broadcastTalkerStatus(void)
   }
   
   stringstream msg;
-  msg << "SvxLink " << SVXLINK_VERSION << " - " << mycall
+  msg << "SvxLink " << SVXLINK_APP_VERSION << " - " << mycall
       << " (" << numConnectedStations() << ")\n\n";
 
   if (squelch_is_open && listen_only_valve->isOpen())
@@ -2075,7 +2077,6 @@ bool ModuleEchoLink::numConCheck(const std::string &callsign)
   if (cit != num_con_map.end())
   {
       // Get an alias (reference) to the callsign and NumConStn objects
-    const string &t_callsign = (*cit).first;
     NumConStn &stn = (*cit).second;
 
       // Calculate time difference from last connection
@@ -2088,8 +2089,9 @@ bool ModuleEchoLink::numConCheck(const std::string &callsign)
     {
       ++stn.num_con;
       stn.last_con = con_time;
-      cout << "### Station " << t_callsign << ", count " << stn.num_con << " of "
-           << num_con_max << " possible number of connects" << endl;
+      //const string &t_callsign = (*cit).first;
+      //cout << "### Station " << t_callsign << ", count " << stn.num_con << " of "
+      //     << num_con_max << " possible number of connects" << endl;
     }
 
       // Number of connects are too high
@@ -2109,8 +2111,8 @@ bool ModuleEchoLink::numConCheck(const std::string &callsign)
   else
   {
       // Insert initial entry on first connect
-    cout << "### Register incoming station, count 1 of " << num_con_max
-         << " possible number of connects" << endl;
+    //cout << "### Register incoming station, count 1 of " << num_con_max
+    //     << " possible number of connects" << endl;
     num_con_map.insert(make_pair(callsign, NumConStn(1, con_time)));
   }
 
@@ -2129,7 +2131,6 @@ void ModuleEchoLink::numConUpdate(void)
   while (cit != num_con_map.end())
   {
       // Get an alias (reference) to the callsign and NumConStn objects
-    const string &t_callsign = (*cit).first;
     const NumConStn &stn = (*cit).second;
 
     struct timeval remove_at = stn.last_con;
@@ -2145,15 +2146,16 @@ void ModuleEchoLink::numConUpdate(void)
       // If the entry have timed out, delete it
     if (timercmp(&remove_at, &now, <))
     {
-      cout << "### Delete " << t_callsign << " from watchlist" << endl;
+      //const string &t_callsign = (*cit).first;
+      //cout << "### Delete " << t_callsign << " from watchlist" << endl;
       num_con_map.erase(cit++);
     }
     else
     {
-      if (stn.num_con > num_con_max)
-      {
-        cout << "### " << t_callsign << " is blocked" << endl;
-      }
+      //if (stn.num_con > num_con_max)
+      //{
+      //  cout << "### " << t_callsign << " is blocked" << endl;
+      //}
       ++cit;
     }
   }

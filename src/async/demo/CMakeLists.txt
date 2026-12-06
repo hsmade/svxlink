@@ -5,16 +5,41 @@ set(CPPPROGS AsyncAudioIO_demo AsyncDnsLookup_demo AsyncFdWatch_demo
              AsyncPtyStreamBuf_demo AsyncMsg_demo AsyncFramedTcpServer_demo
              AsyncFramedTcpClient_demo AsyncAudioSelector_demo
              AsyncAudioFsf_demo AsyncHttpServer_demo AsyncFactory_demo
-             AsyncAudioContainer_demo
+             AsyncAudioContainer_demo AsyncTcpPrioClient_demo
+             AsyncStateMachine_demo AsyncPlugin_demo
+             AsyncSslTcpServer_demo AsyncSslTcpClient_demo
+             AsyncSslX509_demo AsyncDigest_demo
              )
 
+set(QTPROGS AsyncQtApplication_demo)
 
+if(LADSPA_FOUND)
+  set(CPPPROGS ${CPPPROGS} AsyncAudioLADSPAPlugin_demo)
+endif(LADSPA_FOUND)
+
+
+# Build all demo applications
 foreach(prog ${CPPPROGS})
   add_executable(${prog} ${prog}.cpp)
   target_link_libraries(${prog} ${LIBS} asynccpp asyncaudio asynccore)
 endforeach(prog)
 
 if(USE_QT)
+  # Find Qt6
+  find_package(Qt6Core QUIET)
+  if (Qt6Core_FOUND)
+    message("-- Found Qt6 version ${Qt6Core_VERSION_STRING}")
+    find_package(Qt6Gui REQUIRED)
+    find_package(Qt6Widgets REQUIRED)
+    find_package(Qt6Network REQUIRED)
+    include_directories(${Qt6Core_INCLUDE_DIRS} ${Qt6Gui_INCLUDE_DIRS}
+                        ${Qt6Widgets_INCLUDE_DIRS} ${Qt6Network_INCLUDE_DIRS})
+    set(LIBS ${LIBS} ${Qt6Core_LIBRARIES} ${Qt6Gui_LIBRARIES}
+             ${Qt6Widgets_LIBRARIES} ${Qt6Network_LIBRARIES})
+    QT6_WRAP_CPP(QTHEADERS_MOC ${QTHEADERS})
+  endif()
+
+  if (NOT Qt6Core_FOUND)
   # Find Qt5
   find_package(Qt5Core QUIET)
   if (Qt5Core_FOUND)
@@ -35,9 +60,17 @@ if(USE_QT)
     set(LIBS ${LIBS} ${QT_LIBRARIES})
     QT4_WRAP_CPP(QTHEADERS_MOC ${QTHEADERS})
   endif()
+  endif()
 
-  add_executable(AsyncQtApplication_demo AsyncQtApplication_demo.cpp)
-  target_link_libraries(AsyncQtApplication_demo ${LIBS} asyncaudio
-                        asynccore asyncqt)
+  foreach(prog ${QTPROGS})
+    add_executable(${prog} ${prog}.cpp)
+    target_link_libraries(${prog} ${LIBS} asyncaudio asynccore asyncqt)
+  endforeach(prog)
 endif(USE_QT)
+
+# Build the demo plugin used by the AsyncPlugin_demo application
+add_library(DemoPlugin MODULE DemoPlugin.cpp)
+set_target_properties(DemoPlugin PROPERTIES PREFIX "")
+set_property(TARGET DemoPlugin PROPERTY NO_SONAME 1)
+#target_link_libraries(DemoPlugin ${LIBS})
 
